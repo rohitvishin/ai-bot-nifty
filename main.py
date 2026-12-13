@@ -1,0 +1,839 @@
+"""Application entry point.
+
+Phase 0 scope:
+- Startup validation of configuration (--check-config).
+- Structured logging to console and a rotating file under LOG_DIR.
+- Basic startup/shutdown flow with graceful termination on SIGINT/SIGTERM.
+- No broker connection, market data handling or trading logic yet.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime as dt
+import logging
+import logging.handlers
+import os
+import signal
+import sys
+import threading
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from broker import instruments
+from broker.upstox_client import (
+    UpstoxApiError,
+    UpstoxAuthError,
+    UpstoxClient,
+    UpstoxRateLimitError,
+)
+from config import AppConfig, ConfigError, load_config
+from data.candle_builder import CandleBuilder
+from data.collector import MarketDataCollector
+from data.data_quality import DataQualityMonitor, InstrumentInputs, data_gate
+from features import build_feature_snapshot, summarize_snapshot
+from intelligence.market_regime import (
+    MarketRegimeClassifier,
+    RegimeInputs,
+    thresholds_from_config,
+)
+from intelligence.directional_engine import DirectionalSetupEngine
+from intelligence.setup_schema import setup_thresholds_from_config
+from intelligence.opportunity_scoring import (
+    build_scoring_contexts,
+    score_opportunity,
+    scoring_settings_from_config,
+)
+from options.contract_selector import select_contract
+from options.option_evaluator import build_quote_views, option_settings_from_config
+from data.operational_store import (
+    OperationalStore,
+    OpportunityDraft,
+    StoreError,
+    signal_id_for,
+)
+from notifications.dispatcher import DispatchSettings, NotificationDispatcher
+from notifications.message_formatter import (
+    PlaceholderError,
+    build_alert_view,
+    format_alert,
+)
+from notifications.telegram_bot import TelegramClient
+from risk.risk_manager import RiskInputs, decide, risk_settings_from_config
+from signals.opportunity_monitor import OpportunityMonitor, monitor_settings_from_config
+from signals.signal_manager import SqliteSignalState
+
+
+
+
+
+APP_NAME = "nifty-signal-engine"
+logger = logging.getLogger(APP_NAME)
+
+
+def setup_logging(log_level: str, log_dir: str) -> None:
+    """Configure structured application logging (console + rotating file)."""
+    os.makedirs(log_dir, exist_ok=True)
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S%z",
+    )
+
+    root = logging.getLogger()
+    root.setLevel(getattr(logging, log_level.upper(), logging.INFO))
+    root.handlers.clear()
+
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    root.addHandler(console)
+
+    file_handler = logging.handlers.RotatingFileHandler(
+        os.path.join(log_dir, f"{APP_NAME}.log"),
+        maxBytes=5 * 1024 * 1024,
+        backupCount=5,
+    )
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
+
+
+def _shutdown_requested(signum: int, frame: Any) -> None:
+    logger.info("Shutdown signal received (%s).", signal.Signals(signum).name)
+    raise SystemExit(0)
+
+
+def check_config(env: Any = None) -> int:
+    """Validate configuration only. Returns a process exit code."""
+    try:
+        config = load_config(env)
+    except ConfigError as exc:
+        print(f"Configuration check FAILED: {exc}", file=sys.stderr)
+        return 2
+    print("Configuration check OK.")
+    for key, value in config.startup_summary().items():
+        print(f"  {key}: {value}")
+    print(
+        "  secrets: UPSTOX_ACCESS_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID "
+        "are set but not displayed."
+    )
+    return 0
+
+
+def _exchange_today(config: AppConfig) -> dt.date:
+    """Current exchange-local date (separate from processing time)."""
+    return dt.datetime.now(ZoneInfo(config.trading.timezone)).date()
+
+
+def discover(config: AppConfig) -> int:
+    """Phase 1 verification: auth check plus instrument mapping summary."""
+    profile: dict | None = None
+    try:
+        client = UpstoxClient(config.upstox.access_token)
+        try:
+            profile = client.get_profile()
+        except UpstoxAuthError as exc:
+            # Some Upstox apps restrict account endpoints to registered static
+            # IPs (UDAPI1221). Market-data endpoints are not restricted the
+            # same way, so continue; an actually invalid token fails below.
+            logger.warning("Profile endpoint unavailable: %s", exc)
+        universe = instruments.discover_universe(
+            client=client,
+            index_name=config.monitoring.index_name,
+            as_of=_exchange_today(config),
+            strike_span=config.monitoring.strike_span,
+        )
+    except UpstoxAuthError as exc:
+        logger.error("Upstox authentication failed: %s", exc)
+        print(f"Discovery FAILED (auth): {exc}", file=sys.stderr)
+        return 3
+    except UpstoxRateLimitError as exc:
+        logger.error("Upstox rate limit hit: %s", exc)
+        print(f"Discovery FAILED (rate limit): {exc}", file=sys.stderr)
+        return 3
+    except (UpstoxApiError, instruments.InstrumentResolutionError,
+            instruments.InstrumentDataError) as exc:
+        logger.error("Instrument discovery failed: %s", exc)
+        print(f"Discovery FAILED: {exc}", file=sys.stderr)
+        return 4
+
+    summary = universe.summary()
+    logger.info("Instrument discovery completed: %s", summary)
+    if profile is not None:
+        print("Upstox authentication OK "
+              f"(broker={profile.get('broker')}, account_active={profile.get('is_active')}).")
+    else:
+        print("Upstox token accepted by market-data endpoints; the profile "
+              "endpoint is restricted by the app's static-IP whitelist, so the "
+              "account-level check was skipped.")
+    print(f"Index instrument: {summary['index_key']} ({summary['index_symbol']})")
+    print(f"Active option expiry: {summary['expiry']}")
+    print(f"Strike interval: {summary['strike_interval']:g}")
+    print(f"Lot size: {summary['lot_size']}")
+    print(f"ATM strike (from live index LTP): {summary['atm_strike']:g}")
+    print(
+        "Monitoring universe: "
+        f"{summary['monitored_strikes']} strikes around ATM -> "
+        f"{summary['monitored_ce']} CE and {summary['monitored_pe']} PE contracts "
+        f"({len(universe.monitoring_instrument_keys)} keys total)."
+    )
+    print(f"Contracts available at active expiry: {summary['contracts_at_expiry']}")
+    if summary["malformed_rows_skipped"]:
+        print(
+            f"Malformed contract rows skipped (not guessed): "
+            f"{summary['malformed_rows_skipped']}"
+        )
+    ce = universe.contracts_of_type("CE")
+    sample = ", ".join(c.trading_symbol for c in ce[:3]) or "-"
+    print(f"Sample CE symbols near ATM: {sample}")
+    return 0
+
+
+def _instrument_inputs(collector, builder, gap_window_minutes, exchange_now):
+    quote = collector.quote(builder.instrument_key)
+    return InstrumentInputs(
+        quote_present=quote is not None,
+        ltp_valid=bool(quote is not None and quote.ltp and quote.ltp > 0),
+        last_update_age_seconds=collector.quote_age_seconds(
+            builder.instrument_key
+        ),
+        completed_1m_candles=builder.completed_1m_count(),
+        recent_gap_minutes=builder.recent_gap_count(
+            gap_window_minutes, exchange_now
+        ),
+    )
+
+
+HEARTBEAT_FILENAME = "heartbeat"
+LOOP_INTERVAL_SECONDS = 5.0
+EXIT_FEED_STOPPED = 6
+
+
+def write_heartbeat(path: str) -> None:
+    """Refresh the liveness file read by scripts/healthcheck.py."""
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(dt.datetime.now(dt.timezone.utc).isoformat())
+    except OSError:
+        logger.debug("Could not write heartbeat file %s", path)
+
+
+def report_opportunity(
+    decision: Any,
+    store: OperationalStore,
+    signal_state: SqliteSignalState,
+    monitor: OpportunityMonitor,
+    regime: Any,
+    candidates: list,
+    scores_by_type: dict,
+    selections_by_type: dict,
+    spot: float | None,
+    blocked_alert_keys: set[str],
+) -> bool:
+    """Build the alert, persist signal + ACTIVE opportunity + PENDING alert.
+
+    Nothing is recorded unless a valid, placeholder-free alert message can be
+    produced, so a stored opportunity always has a deliverable alert.
+    """
+    key = decision.idempotency_key
+    if key in blocked_alert_keys:
+        return False
+    signal_id = signal_id_for(key)
+    candidate = next(
+        (c for c in candidates if c.candidate_id == decision.setup_candidate_id), None
+    )
+    score = scores_by_type.get(decision.option_type)
+    selection = selections_by_type.get(decision.option_type)
+    assessment = selection.selected if selection is not None else None
+    if candidate is None or score is None or assessment is None:
+        blocked_alert_keys.add(key)
+        logger.error("Cannot build alert for %s: pipeline context missing", signal_id)
+        return False
+    trades_after = signal_state.trades_today(decision.trading_date) + 1
+    try:
+        text = format_alert(
+            build_alert_view(
+                signal_id, decision, regime.regime, candidate, score,
+                assessment, spot, trades_after,
+            )
+        )
+    except PlaceholderError as exc:
+        blocked_alert_keys.add(key)
+        logger.error(
+            "Alert for %s blocked by message validation (%s); signal NOT recorded",
+            signal_id, exc,
+        )
+        store.record_data_quality_event(
+            decision.decided_at, "ALERT_BLOCKED", "ERROR",
+            f"alert for {signal_id} failed message validation: {exc}",
+        )
+        return False
+    draft = OpportunityDraft(
+        market_regime=regime.regime,
+        score_breakdown={
+            "normalized_score": round(score.normalized_score, 2),
+            "coverage_percent": round(score.coverage_percent, 2),
+            "version": score.scoring_version,
+            "components": {
+                name: [round(c.earned, 2), round(c.maximum, 2), bool(c.available)]
+                for name, c in score.component_scores.items()
+            },
+            "unavailable": list(score.unavailable_components),
+        },
+        alert_text=text,
+    )
+    recorded = signal_state.record_signal(decision, draft)
+    if recorded:
+        monitor.refresh()
+        plan = decision.plan
+        logger.warning(
+            "OPPORTUNITY %s %s %s recorded ACTIVE: entry=%.2f target=%.2f stop=%.2f "
+            "(Telegram alert queued; manual execution only)",
+            signal_id, decision.state, decision.contract_symbol,
+            plan.entry_reference_ask, plan.target_premium, plan.stop_loss_premium,
+        )
+    return recorded
+
+
+def store_status(config: AppConfig) -> int:
+    """Print operational-store health: schema, tables, counters, size."""
+    try:
+        store = OperationalStore(config.database_path)
+    except StoreError as exc:
+        print(f"Store check FAILED: {exc}", file=sys.stderr)
+        return 5
+    try:
+        today = _exchange_today(config)
+        print(f"database: {config.database_path}")
+        print(f"schema_version: {store.schema_version()}")
+        print(f"tables: {store.table_names()}")
+        print(f"row_counts: {store.row_counts()}")
+        print(f"trades_today: {store.trades_today(today)}/{config.trading.max_daily_trades}")
+        print(f"pending_notifications: {len(store.pending_notifications())}")
+        print(f"notification_counts: {store.notification_counts()}")
+        print(f"opportunity_counts: {store.opportunity_counts()}")
+        for row in store.active_opportunities():
+            print(
+                f"  ACTIVE {row['opportunity_id']} {row['direction']} "
+                f"{row['trading_symbol']} entry={row['entry_reference']:g} "
+                f"target={row['target_price']:g} stop={row['stop_loss_price']:g}"
+            )
+        print(f"size_bytes: {store.size_bytes()}")
+        print(
+            f"retention: events {config.store.event_retention_days}d, "
+            f"signals {config.store.signal_retention_days}d"
+        )
+        print("(No market data is stored; operational records only.)")
+    finally:
+        store.close()
+    return 0
+
+
+def run(config: AppConfig) -> int:
+    """Run the application.
+
+    Phase 3: live collector feeding in-memory 1m candles (with derived
+    5m/15m) and the data-quality gate. Analysis, scoring, risk and
+    notifications remain future phases.
+    """
+    logger.info(
+        "Starting %s (alert-only mode: collector, analysis pipeline, risk "
+        "decision and operational store; Telegram delivery arrives in "
+        "Phase 11; no orders are ever placed).",
+        APP_NAME,
+    )
+    for key, value in config.startup_summary().items():
+        logger.info("Config %s=%s", key, value)
+
+    stop = threading.Event()
+    signal.signal(signal.SIGINT, _shutdown_requested)
+    signal.signal(signal.SIGTERM, _shutdown_requested)
+    collector_thread: threading.Thread | None = None
+    dispatcher_thread: threading.Thread | None = None
+    exit_code = 0
+
+    collector: MarketDataCollector | None = None
+    try:
+        store = OperationalStore(config.database_path)
+    except StoreError as exc:
+        logger.error(
+            "Operational store unavailable: %s. Refusing to run because "
+            "signals require durable daily-limit state.", exc,
+        )
+        print(f"Startup aborted: {exc}", file=sys.stderr)
+        return 5
+    try:
+        rest = UpstoxClient(config.upstox.access_token)
+        universe = instruments.discover_universe(
+            client=rest,
+            index_name=config.monitoring.index_name,
+            as_of=_exchange_today(config),
+            strike_span=config.monitoring.strike_span,
+        )
+        logger.info("Instrument universe: %s", universe.summary())
+        keys = [universe.underlying_index.instrument_key] + universe.monitoring_instrument_keys
+        exchange_zone = ZoneInfo(config.trading.timezone)
+
+        def exchange_clock() -> dt.datetime:
+            return dt.datetime.now(exchange_zone)
+
+        monitor = OpportunityMonitor(
+            store,
+            monitor_settings_from_config(config),
+            exchange_clock,
+            segment_provider=lambda: (
+                collector.segment_status(config.risk.required_segment)
+                if collector is not None else None
+            ),
+        )
+        # Restart recovery: close opportunities left ACTIVE from earlier dates
+        # or past the cutoff (needs no feed), then resume the rest.
+        monitor.sweep(
+            exchange_clock(), feed_connected=False,
+            quote_lookup=lambda _key: None, age_lookup=lambda _key: None,
+        )
+        resumed = monitor.refresh()
+        extra_keys = sorted(monitor.active_instrument_keys() - set(keys))
+        logger.info(
+            "Restart recovery: resuming %d ACTIVE opportunities "
+            "(%d contract keys outside the current universe will be subscribed)",
+            resumed, len(extra_keys),
+        )
+        collector_keys = keys + extra_keys
+        collector = MarketDataCollector.live(
+            rest_client=rest,
+            instrument_keys=collector_keys,
+            mode=config.feed.mode,
+            stale_after_seconds=config.feed.stale_after_seconds,
+            chunk_size=config.feed.chunk_size,
+            reconnect_base_seconds=config.feed.reconnect_base_seconds,
+            reconnect_max_attempts=config.feed.reconnect_max_attempts,
+            timezone_name=config.trading.timezone,
+        )
+        collector_thread = threading.Thread(
+            target=collector.run, args=(stop,), name="feed-collector", daemon=True
+        )
+        collector.attach_observer(monitor.on_quote)
+        collector_thread.start()
+        logger.info(
+            "Market-data collector started (%d instrument keys).", len(collector_keys)
+        )
+        dispatcher = NotificationDispatcher(
+            store,
+            TelegramClient(
+                config.telegram.bot_token,
+                config.telegram.chat_id,
+                timeout=config.notify.request_timeout_seconds,
+            ),
+            DispatchSettings(
+                send_enabled=config.notify.send_enabled,
+                max_alert_age_seconds=config.notify.max_alert_age_seconds,
+                max_attempts=config.notify.max_attempts,
+                retry_base_seconds=config.notify.retry_base_seconds,
+                retry_max_seconds=config.notify.retry_max_seconds,
+            ),
+            exchange_clock,
+        )
+        dispatcher_thread = threading.Thread(
+            target=dispatcher.run, args=(stop,), name="telegram-dispatcher", daemon=True
+        )
+        dispatcher_thread.start()
+        blocked_alert_keys: set[str] = set()
+        logger.info(
+            "Notification dispatcher started (send_enabled=%s); pending messages "
+            "from earlier runs resume automatically.", config.notify.send_enabled,
+        )
+
+        builders = {
+            key: CandleBuilder(
+                instrument_key=key,
+                timezone_name=config.trading.timezone,
+                session_open=config.trading.market_open,
+                session_close=config.trading.market_close,
+            )
+            for key in keys
+        }
+
+        def feed_builder(instrument_key: str, fields: dict) -> None:
+            target = builders.get(instrument_key)
+            if target is not None:
+                target.add_observation(
+                    fields.get("exchange_ts_ms"),
+                    fields.get("ltp"),
+                    fields.get("volume_today"),
+                )
+
+        collector.attach_observer(feed_builder)
+        quality_monitor = DataQualityMonitor(
+            warmup_minutes=config.data_quality.warmup_minutes,
+            gap_window_minutes=config.data_quality.gap_window_minutes,
+            stale_after_seconds=config.feed.stale_after_seconds,
+        )
+        index_key = universe.underlying_index.instrument_key
+        option_keys = universe.monitoring_instrument_keys
+        prior_option_quotes: dict[str, object] = {}
+        last_prior_capture: dt.datetime | None = None
+        regime_classifier = MarketRegimeClassifier(
+            thresholds_from_config(config)
+        )
+        last_regime_label: str | None = None
+        setup_engine = DirectionalSetupEngine(
+            setup_thresholds_from_config(config)
+        )
+        last_candidate_ids: tuple[str, ...] = ()
+        scoring_settings = scoring_settings_from_config(config)
+        last_score_summary: tuple[str, ...] = ()
+        option_settings = option_settings_from_config(config)
+        last_selection_summary: tuple[str, ...] = ()
+        risk_settings = risk_settings_from_config(config)
+        signal_state = SqliteSignalState(store, config.trading.max_daily_trades)
+        last_decision_summary: tuple[str, ...] = ()
+        last_index_state: str | None = None
+        last_connection_state: str | None = None
+        last_cleanup: dt.datetime | None = None
+        logger.info(
+            "Operational store ready: trades_today=%d/%d (restored from disk)",
+            store.trades_today(_exchange_today(config)),
+            config.trading.max_daily_trades,
+        )
+
+        heartbeat_file = os.path.join(config.log_dir, HEARTBEAT_FILENAME)
+        while not stop.is_set():
+            stop.wait(timeout=LOOP_INTERVAL_SECONDS)
+            if collector_thread is not None and not collector_thread.is_alive():
+                # The feed gave up (reconnect attempts exhausted) or died.
+                # Continuing would leave the engine running but deaf, so exit
+                # non-zero and let the supervisor (Docker) restart it. The
+                # heartbeat is deliberately NOT refreshed.
+                logger.error(
+                    "Market-data collector is no longer running "
+                    "(reconnect attempts exhausted: %s); exiting with code %d "
+                    "so the supervisor restarts the engine.",
+                    collector.health_snapshot().get("reconnect_exhausted"),
+                    EXIT_FEED_STOPPED,
+                )
+                store.record_data_quality_event(
+                    dt.datetime.now(exchange_zone),
+                    "FEED_COLLECTOR_STOPPED",
+                    "ERROR",
+                    "market-data collector stopped; engine exiting for restart",
+                )
+                exit_code = EXIT_FEED_STOPPED
+                break
+            write_heartbeat(heartbeat_file)
+            exchange_now = dt.datetime.now(ZoneInfo(config.trading.timezone))
+            for target in builders.values():
+                target.complete_as_of(exchange_now)
+            monitor.sweep(
+                exchange_now,
+                feed_connected=collector.connection_state() == "CONNECTED",
+                quote_lookup=collector.quote,
+                age_lookup=collector.quote_age_seconds,
+            )
+            index_builder = builders[index_key]
+            results = {
+                key: quality_monitor.evaluate(
+                    key,
+                    _instrument_inputs(
+                        collector, builders[key],
+                        config.data_quality.gap_window_minutes, exchange_now,
+                    ),
+                )
+                for key in keys
+            }
+            allowed, blocking = data_gate(results)
+            index_summary = index_builder.summary()
+            snapshot = build_feature_snapshot(
+                index_candles_1m=index_builder.candles("1m"),
+                index_quote=collector.quote(index_key),
+                option_contracts=universe.monitored_contracts,
+                option_quotes_current={
+                    key: collector.quote(key) for key in option_keys
+                },
+                option_quotes_prior=prior_option_quotes or None,
+            )
+            feature_summary = summarize_snapshot(snapshot)
+            regime = regime_classifier.evaluate(
+                RegimeInputs.from_parts(
+                    closes=[c.close for c in index_builder.candles("1m")],
+                    price_features=snapshot.price,
+                    volatility_features=snapshot.volatility,
+                )
+            )
+            if regime.regime != last_regime_label:
+                logger.info(
+                    "Regime transition -> %s (previous=%s, held=%s)",
+                    regime.regime, regime.previous_regime,
+                    regime.held_by_hysteresis,
+                )
+                for line in regime.evidence:
+                    logger.info("Regime evidence: %s", line)
+                last_regime_label = regime.regime
+            completed_closes_series = index_builder.candles("1m")
+            candidates = setup_engine.evaluate(
+                completed_closes_series,
+                chain_metrics=snapshot.chain,
+                exchange_now=exchange_now,
+            )
+            candidate_ids = tuple(c.candidate_id for c in candidates)
+            if candidate_ids != last_candidate_ids:
+                logger.info(
+                    "Active directional candidates: %d", len(candidates)
+                )
+                for candidate in candidates:
+                    logger.info(
+                        "Candidate %s: direction=%s type=%s reference=%s "
+                        "entry_trigger=%s invalidation=%s expiry=%s",
+                        candidate.candidate_id,
+                        candidate.direction,
+                        candidate.setup_type,
+                        candidate.reference_level,
+                        candidate.entry_trigger,
+                        candidate.invalidation_level,
+                        candidate.expiry.isoformat(),
+                    )
+                last_candidate_ids = candidate_ids
+            index_quote = collector.quote(index_key)
+            last_close = (
+                float(index_quote.ltp)
+                if index_quote is not None and index_quote.ltp
+                else (
+                    float(completed_closes_series[-1].close)
+                    if completed_closes_series
+                    else None
+                )
+            )
+            quote_views = build_quote_views(
+                option_keys,
+                quote_lookup=collector.quote,
+                age_lookup=collector.quote_age_seconds,
+                prior_lookup=prior_option_quotes.get,
+            )
+            selection_summaries: list[str] = []
+            selections_by_type: dict[str, object] = {}
+            for candidate in candidates:
+                selection = select_contract(
+                    candidate=candidate,
+                    contracts=universe.monitored_contracts,
+                    atm_strike=universe.atm_strike,
+                    strike_interval=universe.strike_interval,
+                    active_expiry=universe.expiry,
+                    quote_views=quote_views,
+                    exchange_now=exchange_now,
+                    settings=option_settings,
+                )
+                chosen = (
+                    selection.selected.trading_symbol
+                    if selection.selected is not None
+                    else "NONE"
+                )
+                selection_summaries.append(
+                    f"{candidate.candidate_id}->{chosen}"
+                )
+                selections_by_type.setdefault(selection.option_type, selection)
+            if tuple(selection_summaries) != last_selection_summary:
+                for summary in selection_summaries:
+                    logger.info("Contract selection %s", summary)
+                last_selection_summary = tuple(selection_summaries)
+            score_summaries: list[str] = []
+            scores_by_type: dict[str, object] = {}
+            for scoring_direction in ("CE", "PE"):
+                score = score_opportunity(
+                    config=scoring_settings,
+                    **build_scoring_contexts(
+                        scoring_direction,
+                        snapshot,
+                        regime,
+                        candidates,
+                        last_close,
+                    ),
+                )
+                scores_by_type[scoring_direction] = score
+                score_summaries.append(
+                    f"{score.direction}:{score.normalized_score:.1f}/{score.band}"
+                    f"/cov{score.coverage_percent:.0f}%"
+                    f"/elig{'Y' if score.alert_eligible_by_score else 'N'}"
+                )
+            if tuple(score_summaries) != last_score_summary:
+                for direction_summary in score_summaries:
+                    logger.info("Opportunity score %s", direction_summary)
+                last_score_summary = tuple(score_summaries)
+
+            health_now = collector.health_snapshot()
+            segment_statuses = health_now["segment_statuses"]
+            index_state = results[index_key].state.value
+            if index_state != last_index_state:
+                store.record_data_quality_event(
+                    exchange_now,
+                    f"INDEX_{index_state}",
+                    "INFO" if index_state == "HEALTHY" else "WARNING",
+                    results[index_key].reasons[0],
+                    instrument_key=index_key,
+                )
+                last_index_state = index_state
+            connection_state = health_now["connection_state"]
+            if connection_state != last_connection_state:
+                store.record_data_quality_event(
+                    exchange_now,
+                    f"FEED_{connection_state}",
+                    "INFO" if connection_state == "CONNECTED" else "WARNING",
+                    f"feed connection state {connection_state}; "
+                    f"reconnect attempts {health_now['stats']['reconnect_attempts']}",
+                )
+                last_connection_state = connection_state
+            if (
+                last_cleanup is None
+                or (exchange_now - last_cleanup).total_seconds() >= 6 * 3600
+            ):
+                removed = store.cleanup(
+                    exchange_now,
+                    config.store.event_retention_days,
+                    config.store.signal_retention_days,
+                )
+                logger.info("Operational store cleanup removed %s", removed)
+                last_cleanup = exchange_now
+            # Required for a signal: the NIFTY index series (all analysis uses
+            # index candles). Option quote freshness is enforced per selected
+            # contract by the evaluator; far-strike options that tick rarely
+            # must not block every session.
+            required_allowed, required_blocking = data_gate(
+                {index_key: results[index_key]}
+            )
+            decision = decide(
+                RiskInputs(
+                    exchange_now=exchange_now,
+                    data_gate_allowed=required_allowed,
+                    data_gate_blocking=required_blocking,
+                    segment_statuses=segment_statuses,
+                    spot_ltp=last_close,
+                    candidates=candidates,
+                    scores=scores_by_type,
+                    selections=selections_by_type,
+                    active_expiry=universe.expiry,
+                ),
+                signal_state,
+                risk_settings,
+            )
+            decision_summary = (
+                decision.state,
+                "; ".join(decision.veto_reasons[:2] + decision.wait_reasons[:2]),
+            )
+            if decision_summary != last_decision_summary:
+                logger.info(
+                    "Decision %s | vetoes=%s | waits=%s",
+                    decision.state,
+                    list(decision.veto_reasons[:3]),
+                    list(decision.wait_reasons[:3]),
+                )
+                last_decision_summary = decision_summary
+            if decision.actionable:
+                report_opportunity(
+                    decision=decision,
+                    store=store,
+                    signal_state=signal_state,
+                    monitor=monitor,
+                    regime=regime,
+                    candidates=candidates,
+                    scores_by_type=scores_by_type,
+                    selections_by_type=selections_by_type,
+                    spot=last_close,
+                    blocked_alert_keys=blocked_alert_keys,
+                )
+            logger.info(
+                "Pipeline health: gate=%s index_state=%s candles_1m=%d "
+                "forming=%s gaps=%d blocked_instruments=%d frames=%s "
+                "ema20=%s rsi=%s vwap=%s pcr=%s regime=%s candidates=%d "
+                "scores=[%s] chain_premium_coverage=%s",
+                allowed,
+                results[index_key].state.value,
+                index_summary["completed_1m"],
+                index_summary["forming"],
+                index_summary["gap_minutes"],
+                len(blocking),
+                collector.health_snapshot()["stats"]["frames"],
+                "yes" if snapshot.price["ema20"].available else "no",
+                "yes" if snapshot.price["rsi"].available else "no",
+                "yes" if snapshot.price["vwap"].available else "no",
+                "yes" if snapshot.chain.pcr.available else "no",
+                regime.regime,
+                len(candidates),
+                "; ".join(score_summaries),
+                snapshot.chain.coverage["with_premium"],
+            )
+            if (
+                last_prior_capture is None
+                or (exchange_now - last_prior_capture).total_seconds() >= 60.0
+            ):
+                prior_option_quotes = {
+                    key: copy.copy(collector.quote(key))
+                    for key in option_keys
+                    if collector.quote(key) is not None
+                }
+                last_prior_capture = exchange_now
+    except (UpstoxAuthError, UpstoxRateLimitError) as exc:
+        logger.error(
+            "Startup failed (Upstox authentication/rate limit): %s. Renew "
+            "UPSTOX_ACCESS_TOKEN in .env, then restart the application.", exc,
+        )
+        return 3
+    except (
+        UpstoxApiError,
+        instruments.InstrumentResolutionError,
+        instruments.InstrumentDataError,
+    ) as exc:
+        logger.error("Startup failed during instrument discovery: %s", exc)
+        return 4
+    finally:
+        stop.set()
+        if collector_thread is not None:
+            collector_thread.join(timeout=15.0)
+        if dispatcher_thread is not None:
+            dispatcher_thread.join(timeout=15.0)
+        store.close()
+        logger.info("Shutdown complete.")
+
+    return exit_code
+
+
+
+def main(argv: list[str] | None = None, env: dict | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=APP_NAME)
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate configuration and exit without starting the engine.",
+    )
+    parser.add_argument(
+        "--store-status",
+        action="store_true",
+        help="Print operational-store schema, tables, counters and size, then exit.",
+    )
+    parser.add_argument(
+        "--discover",
+        action="store_true",
+        help="Verify Upstox authentication and print the NIFTY instrument "
+        "mapping and ATM monitoring universe, then exit.",
+    )
+    args = parser.parse_args(argv)
+
+    # Logging bootstrap before config validation uses safe defaults; the real
+    # level/directory are applied once configuration loads successfully.
+    try:
+        config = load_config(env)
+    except ConfigError as exc:
+        print(f"Startup aborted: {exc}", file=sys.stderr)
+        return 2
+
+    setup_logging(config.log_level, config.log_dir)
+
+    if args.check_config:
+        return check_config()
+    if args.discover:
+        return discover(config)
+    if args.store_status:
+        return store_status(config)
+
+    return run(config)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,248 @@
+# NIFTY CE/PE Signal Engine
+
+Python-based NIFTY 50 intraday CE/PE opportunity detector with Telegram
+alerts. Upstox market data, manual execution only. This repository follows
+the phased implementation contract in
+`../DEVELOPER_README_NIFTY_CE_PE_SIGNAL_ENGINE.md`.
+
+**Current status: Phase 11 complete (Telegram notifications and opportunity tracking).**
+Phases 1-11 are implemented and tested. Phase 11 adds persisted, retry-safe
+Telegram alerts; every reported opportunity is saved with its original entry,
+premium target and stop-loss; ACTIVE opportunities are monitored on the live
+option premium (LTP) and produce exactly one TARGET_HIT / STOP_LOSS_HIT
+notification, or are closed by time at the end-of-day cutoff. Monitoring and
+delivery resume after a restart. Trigger price source: the contract's LTP
+from the shared Upstox feed; stale or pre-alert prices never trigger.
+Earlier phases: Upstox REST authentication and NIFTY
+instrument mapping, the protobuf v3 market-data feed collector with reconnect
+and staleness handling, in-memory 1m candles with derived 5m/15m series and
+the data-quality gate, pure feature functions with availability metadata,
+the deterministic market-regime classifier with hysteresis, the directional
+setup engine with explicit triggers/invalidation/expiry, and the explainable
+CE/PE opportunity-scoring engine with proportional components, documented
+normalization, coverage gating and configurable weights/bands/thresholds.
+Option-contract selection, risk decisioning and Telegram remain future
+phases.
+
+## Non-negotiable rules (summary)
+
+- Decision-support and alerting only; never places, modifies or cancels orders.
+- No market-data archive, no backtesting dataset, no ML, no dashboard.
+- Market data stays in memory; SQLite holds operational state only.
+- Hard safety/data-quality gates are separate from and outrank the opportunity score.
+- Missing Upstox data stays explicitly unavailable; nothing is fabricated.
+
+## Repository layout
+
+```text
+main.py                  entry point; startup/shutdown flow
+config.py                typed configuration loading and validation
+requirements.txt         bounded dependencies
+.env.example             configuration placeholders (never real secrets)
+broker/                  Upstox API/WebSocket/instrument wrappers (Phase 1+)
+data/                    collector, normalizer, candles, data quality, store
+features/                technical/volatility/option-chain features
+intelligence/            regime, setups, directional engine, scoring
+options/                 contract selection and evaluation
+risk/                    risk gates and final decision
+signals/                 signal lifecycle management
+notifications/           Telegram delivery
+tests/                   pytest suite with synthetic fixtures only
+scripts/                 operational CLI helpers (e.g. data health)
+logs/                    runtime logs (gitignored)
+```
+
+## Run with Docker (recommended)
+
+Requires Docker Desktop (or Docker Engine + Compose v2). The image uses
+Python 3.12, runs as an unprivileged user on a read-only filesystem, and
+contains no secrets and no order-placement code.
+
+```bash
+cd nifty-signal-engine
+cp .env.example .env          # first time only; fill in the three secrets
+docker compose up -d --build  # build and start in the background
+docker compose logs -f        # follow the live log (Ctrl-C leaves it running)
+docker compose ps             # STATUS shows "healthy" after ~20 seconds
+docker compose down           # stop and remove the container (data is kept)
+```
+
+Useful one-off commands (run beside the live container, same volume):
+
+```bash
+docker compose run --rm engine python main.py --check-config
+docker compose run --rm engine python main.py --discover
+docker compose exec engine python main.py --store-status
+docker compose exec engine python scripts/data_health.py --duration 20
+docker compose run --rm --no-deps --entrypoint python engine -m pytest -o addopts= -p no:cacheprovider -q
+```
+
+How it works:
+
+- Secrets come from `.env` via `env_file` at start-up only; `.dockerignore`
+  keeps `.env`, local databases and logs out of the image.
+- Everything the engine writes lives on the named volume `engine-data`
+  mounted at `/data`: the SQLite operational store
+  (`/data/operational.sqlite3`), rotating logs (`/data/logs`) and the
+  liveness heartbeat. Signals, the daily trade counter, active opportunities
+  and pending Telegram messages therefore survive `docker compose down`,
+  restarts and rebuilds. `docker compose down -v` deletes that volume.
+  The container does NOT use the `operational.sqlite3` in your project
+  folder; it starts with its own empty store.
+- `restart: unless-stopped` brings the engine back after crashes or a reboot.
+  `docker stop` sends SIGTERM and the engine shuts down gracefully (usually
+  within seconds; limit 40s).
+- Health: the main loop refreshes a heartbeat file every 5 seconds and
+  Docker marks the container `unhealthy` if it goes stale (90s).
+- Container logs are capped at 5 x 10 MB. Application logs also rotate under
+  `/data/logs`.
+
+Operating notes:
+
+- Use an Upstox **Analytics access token** for `UPSTOX_ACCESS_TOKEN`. It is
+  read-only, valid for one year, and covers everything this engine uses
+  (Market Data and real-time streaming); it cannot place, modify or cancel
+  orders, which backs up the project rule that orders are never placed.
+  Normal Upstox access tokens expire daily and are not recommended here.
+  The engine does not warn before expiry, so note the token's expiry date
+  (decode the `exp` claim or check the Upstox developer dashboard) and renew
+  it in time.
+- After changing `UPSTOX_ACCESS_TOKEN` in `.env`, apply it with
+  `docker compose up -d --force-recreate` (changes to `.env` are only read
+  when the container is created). With an expired token the engine logs a
+  clear error and exits with code 3; Docker keeps retrying with growing
+  delays until the token is renewed.
+- Upstox IP rules apply to the machine's public IP; the container uses the
+  Docker host's IP, so whitelist that one (on a VPS, its static IP).
+- Set `TELEGRAM_SEND_ENABLED=false` in `.env` for a dry run that stores
+  alerts without sending them.
+
+## Setup without Docker (Python 3.12+)
+
+```bash
+cd nifty-signal-engine
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env   # then fill in real Upstox/Telegram credentials
+```
+
+## Verify installation
+
+```bash
+# Configuration validation only; prints a readable failure if required
+# variables are missing or invalid. Secrets are never displayed.
+python main.py --check-config
+
+# Upstox auth check plus NIFTY instrument-mapping/universe summary.
+python main.py --discover
+
+# Operational store health: schema version, tables, counters, retention.
+python main.py --store-status
+
+# Live feed health report (connection, subscriptions, staleness, counters).
+python scripts/data_health.py --duration 20
+
+# Test suite (synthetic fixtures only; no live credentials needed).
+pytest
+```
+
+## Running
+
+```bash
+python main.py
+```
+
+Phase 0 runs a validated skeleton loop only. Later phases replace it with
+the live pipeline: feed -> candles -> features -> regime -> setups ->
+scoring -> contract selection -> risk gates -> signal -> Telegram.
+
+## Configuration variables
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| UPSTOX_ACCESS_TOKEN | yes | - | Upstox API access token (secret) |
+| TELEGRAM_BOT_TOKEN | yes | - | Telegram bot token (secret) |
+| TELEGRAM_CHAT_ID | yes | - | Alert recipient chat ID (secret) |
+| TIMEZONE | no | Asia/Kolkata | IANA timezone for time handling |
+| MARKET_OPEN | no | 09:15 | Exchange open (HH:MM) |
+| MARKET_CLOSE | no | 15:30 | Exchange close (HH:MM) |
+| MAX_DAILY_TRADES | no | 2 | Max actionable signals per day |
+| ALERT_SCORE_THRESHOLD | no | 75 | Alert eligibility score threshold |
+| OPERATIONAL_DB_PATH | no | operational.sqlite3 | SQLite operational store path |
+| LOG_LEVEL | no | INFO | Application log level |
+| LOG_DIR | no | logs | Log directory |
+| DIAGNOSTIC_MESSAGES_ENABLED | no | false | Diagnostic Telegram messages (dev only) |
+| NIFTY_INDEX_NAME | no | NIFTY 50 | Index resolved via instrument search |
+| MONITOR_STRIKE_SPAN | no | 15 | Strikes each side of ATM monitored |
+| FEED_MODE | no | full | Feed subscription mode (ltpc/full) |
+| STALE_FEED_SECONDS | no | 15 | Stale threshold per instrument |
+| FEED_CHUNK_SIZE | no | 500 | Max keys per subscribe message |
+| FEED_RECONNECT_BASE_SECONDS | no | 1.0 | Reconnect backoff base |
+| FEED_RECONNECT_MAX_ATTEMPTS | no | 10 | Bounded consecutive reconnect attempts |
+| CANDLE_WARMUP_MINUTES | no | 60 | Completed 1m candles required as warm-up |
+| CANDLE_GAP_WINDOW_MINUTES | no | 15 | Missing-minute look-back for GAP_DETECTED |
+| REGIME_MIN_CANDLES | no | 30 | Completed 1m closes required for regime labelling |
+| REGIME_TREND_CONSISTENCY | no | 0.6 | Agreeing-move fraction needed for a trend |
+| REGIME_TREND_ATR_MULT | no | 1.5 | Net-move multiple of dispersion for a trend |
+| REGIME_RANGING_ATR_MULT | no | 0.8 | Net-move multiple of dispersion for a range |
+| REGIME_VOL_EXPANSION | no | 1.5 | Expansion ratio for the uncertain regime |
+| REGIME_VOL_IMMEDIATE | no | 2.0 | Expansion ratio switching regimes instantly |
+| REGIME_WHIPSAW_ALTERNATION | no | 0.6 | Alternation ratio marking whipsaw |
+| REGIME_CONFIRM_CYCLES | no | 2 | Consecutive agreeing evaluations per switch |
+| SETUP_LOOKBACK_CANDLES | no | 20 | Completed candles forming reference levels |
+| SETUP_BREAKOUT_BUFFER_POINTS | no | 10.0 | Points beyond reference for a valid break close |
+| SETUP_RETEST_TOLERANCE_POINTS | no | 10.0 | Retest zone width around the reference |
+| SETUP_MAX_RETEST_CANDLES | no | 5 | Candles allowed between break and retest |
+| SETUP_EXPIRY_MINUTES | no | 45 | Candidate lifetime after detection |
+| SETUP_REJECTION_BUFFER_POINTS | no | 5.0 | Pierce depth for a failed-break candle |
+| SETUP_CONFIRM_CANDLES | no | 1 | Confirming completed candles after the break |
+| SETUP_MIN_OI_CONTRACTS | no | 5 | OI-change contracts per side for reliable evidence |
+| SCORE_WEIGHT_STRUCTURE | no | 25.0 | Structure/regime evidence-group weight |
+| SCORE_WEIGHT_SETUP | no | 20.0 | Setup-quality evidence-group weight |
+| SCORE_WEIGHT_MOMENTUM | no | 15.0 | Momentum evidence-group weight |
+| SCORE_WEIGHT_OPTION_PREMIUM | no | 15.0 | Premium-confirmation evidence-group weight |
+| SCORE_WEIGHT_VWAP | no | 10.0 | VWAP/price-location evidence-group weight |
+| SCORE_WEIGHT_PARTICIPATION | no | 10.0 | Participation evidence-group weight |
+| SCORE_WEIGHT_VOLATILITY | no | 5.0 | Volatility-suitability evidence-group weight |
+| SCORE_ALERT_THRESHOLD | no | 75.0 | Normalized score qualifying for alert checks |
+| SCORE_MIN_COVERAGE_PERCENT | no | 70.0 | Minimum available evidence share |
+| SCORE_MIN_OPTION_CONTRACTS | no | 5 | Premium-change contracts per direction side |
+| OPTION_STRIKE_OFFSETS | no | 0,1 | ATM-relative strike offsets (positive = OTM) |
+| OPTION_MAX_SPREAD_PERCENT | no | 5.0 | Maximum bid-ask spread as percent of mid |
+| OPTION_MIN_BID_QTY | no | 130 | Minimum top-of-book bid and ask quantity |
+| OPTION_MIN_VOLUME | no | 1000 | Minimum traded volume today |
+| OPTION_MIN_OI | no | 10000 | Minimum open interest when supplied |
+| OPTION_MIN_PREMIUM | no | 5.0 | Premium floor (never a ranking criterion) |
+| OPTION_MAX_QUOTE_AGE_SECONDS | no | 10.0 | Maximum quote age at evaluation |
+| OPTION_EXPIRY_DAY_CUTOFF | no | 14:30 | Expiry-day contracts rejected from this time |
+| OPTION_MIN_MINUTES_TO_CLOSE | no | 15 | No evaluation this close to session end |
+| OPTION_MIN_ABS_DELTA / OPTION_MAX_ABS_DELTA | no | 0.25 / 0.75 | Delta range, only when Greeks are reliable |
+| OPTION_REQUIRE_PREMIUM_CONFIRMATION | no | false | Block when premium is not rising |
+| RISK_LAST_ENTRY_TIME | no | 15:00 | No new entries at/after this exchange time |
+| RISK_REQUIRED_SEGMENT | no | NSE_FO | Feed segment that must report NORMAL_OPEN |
+| RISK_LOTS | no | 1 | Lots used for risk and cost estimates |
+| RISK_TARGET_R_MULTIPLE | no | 2.0 | Target distance as multiple of spot risk |
+| RISK_MIN_REWARD_RISK | no | 1.3 | Minimum estimated reward/risk after costs |
+| RISK_MAX_LOSS_PER_TRADE | no | 5000 | Maximum estimated loss per trade (rupees) |
+| RISK_BROKERAGE_PER_ORDER / RISK_FEES_PERCENT / RISK_SLIPPAGE_POINTS | no | 20 / 0.1 / 0.5 | Cost ASSUMPTIONS (estimates only) |
+| RISK_MAX_SPOT_DRIFT_POINTS | no | 25 | Refuse to chase beyond this drift from the trigger |
+| TELEGRAM_SEND_ENABLED | no | true | false = store alerts but do not send (dry run) |
+| TELEGRAM_MAX_ALERT_AGE_SECONDS | no | 600 | Entry alerts older than this are abandoned, never sent late |
+| TELEGRAM_MAX_ATTEMPTS | no | 8 | Delivery attempts per message before it is abandoned |
+| TELEGRAM_RETRY_BASE_SECONDS / TELEGRAM_RETRY_MAX_SECONDS | no | 5 / 120 | Exponential retry backoff and cap |
+| TELEGRAM_REQUEST_TIMEOUT_SECONDS | no | 10 | HTTP timeout for each Telegram call |
+| OPPORTUNITY_CLOSE_TIME | no | 15:30 | ACTIVE opportunities close as CLOSED_BY_TIME from this time |
+| OPPORTUNITY_MAX_PRICE_AGE_SECONDS | no | 30 | Older price observations never trigger an outcome |
+| STORE_EVENT_RETENTION_DAYS | no | 30 | Retention for data-quality events, delivered notifications, closed-signal events |
+| STORE_SIGNAL_RETENTION_DAYS | no | 365 | Retention for closed signal records and daily counters |
+
+## Phase roadmap
+
+Phase 0 skeleton -> 1 Upstox auth/instruments -> 2 WebSocket collector ->
+3 candles/data quality -> 4 features -> 5 regime -> 6 setups -> 7 scoring ->
+8 option selection -> 9 risk decision -> 10 SQLite operational persistence ->
+11 Telegram alerts -> 12 paper operation and VPS deployment.
+
+
+Each phase is implemented, tested and approved before the next begins.

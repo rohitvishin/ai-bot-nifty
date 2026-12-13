@@ -1,0 +1,902 @@
+"""SQLite operational persistence (Phase 10) - repository layer.
+
+STORAGE POLICY (guide rules 3-6, section 7): this is NOT a market-data
+store. It holds only:
+  signals, signal_events, notification_events, daily_state,
+  data_quality_events.
+Ticks, candles, option-chain snapshots, feature vectors, score history and
+rejected candidates are never written, and no method here accepts them.
+All SQL lives in this module; strategy/risk code only calls methods.
+
+Guarantees:
+- Recording a signal is ONE transaction: duplicate check by idempotency key,
+  daily-limit check, signal insert, daily counter increment and the CREATED
+  event. A restart therefore cannot reset the limit and duplicate processing
+  cannot create a second signal.
+- Notification rows are keyed by a unique idempotency key; a DELIVERED row is
+  never regressed, so retries cannot cause duplicate messages once delivery
+  was recorded, and undelivered rows can be recovered after a restart.
+- Free text is length-limited and redacted (bot tokens, bearer tokens);
+  event details are restricted to a small whitelist of operational keys.
+- Schema is versioned via PRAGMA user_version; a database from a newer
+  version is refused, and a file backup is taken before any migration of an
+  existing database.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import datetime as dt
+import enum
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import threading
+import typing
+
+SCHEMA_VERSION = 2
+
+ALLOWED_TABLES = frozenset(
+    {
+        "signals",
+        "signal_events",
+        "notification_events",
+        "daily_state",
+        "data_quality_events",
+        "opportunities",  # Phase 11: Telegram-reported opportunity tracking
+        "sqlite_sequence",  # SQLite's own AUTOINCREMENT bookkeeping
+    }
+)
+
+OPPORTUNITY_ACTIVE = "ACTIVE"
+OPPORTUNITY_TARGET_HIT = "TARGET_HIT"
+OPPORTUNITY_STOP_LOSS_HIT = "STOP_LOSS_HIT"
+OPPORTUNITY_CLOSED_BY_TIME = "CLOSED_BY_TIME"
+OPPORTUNITY_MANUAL_REVIEW = "MANUAL_REVIEW"
+TERMINAL_OPPORTUNITY_STATUSES = frozenset(
+    {
+        OPPORTUNITY_TARGET_HIT,
+        OPPORTUNITY_STOP_LOSS_HIT,
+        OPPORTUNITY_CLOSED_BY_TIME,
+        OPPORTUNITY_MANUAL_REVIEW,
+    }
+)
+MESSAGE_TEXT_LIMIT = 4096
+SCORE_BREAKDOWN_LIMIT = 3000
+
+ALLOWED_DETAIL_KEYS = frozenset(
+    {"from_status", "to_status", "reason", "note", "channel", "attempt", "delivery"}
+)
+
+SEVERITIES = ("INFO", "WARNING", "ERROR")
+_TEXT_LIMIT = 200
+_SUMMARY_LIMIT = 300
+
+_REDACTIONS = (
+    (re.compile(r"bot\d+:[A-Za-z0-9_\-]+"), "bot<redacted>"),
+    (re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]+"), "Bearer <redacted>"),
+    (re.compile(r"(?i)(token|secret|password)=([^\s&]+)"), r"\1=<redacted>"),
+)
+
+_SCHEMA_V1 = (
+    """
+    CREATE TABLE signals (
+        id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        trading_date TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('BULLISH','BEARISH')),
+        setup_type TEXT NOT NULL,
+        instrument_key TEXT NOT NULL,
+        option_symbol TEXT NOT NULL,
+        expiry TEXT NOT NULL,
+        strike REAL NOT NULL,
+        option_type TEXT NOT NULL CHECK (option_type IN ('CE','PE')),
+        opportunity_score REAL NOT NULL,
+        score_band TEXT NOT NULL,
+        score_coverage REAL NOT NULL,
+        entry_reference REAL NOT NULL,
+        invalidation_reference REAL NOT NULL,
+        exit_plan TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('ACTIVE','CLOSED'))
+    )
+    """,
+    "CREATE INDEX idx_signals_trading_date ON signals (trading_date)",
+    "CREATE INDEX idx_signals_instrument_status ON signals (instrument_key, status)",
+    """
+    CREATE TABLE signal_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        signal_id TEXT NOT NULL REFERENCES signals (id) ON DELETE CASCADE,
+        event_type TEXT NOT NULL,
+        event_at TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}'
+    )
+    """,
+    "CREATE INDEX idx_signal_events_signal ON signal_events (signal_id)",
+    """
+    CREATE TABLE notification_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        signal_id TEXT NOT NULL REFERENCES signals (id) ON DELETE CASCADE,
+        channel TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK (status IN ('PENDING','DELIVERED','FAILED')),
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        last_attempt_at TEXT,
+        delivered_at TEXT,
+        error_summary TEXT
+    )
+    """,
+    """
+    CREATE TABLE daily_state (
+        trading_date TEXT PRIMARY KEY,
+        actual_trade_count INTEGER NOT NULL CHECK (actual_trade_count >= 0),
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE data_quality_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_at TEXT NOT NULL,
+        instrument_key TEXT,
+        event_type TEXT NOT NULL,
+        severity TEXT NOT NULL CHECK (severity IN ('INFO','WARNING','ERROR')),
+        summary TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_dq_events_event_at ON data_quality_events (event_at)",
+)
+
+_SCHEMA_V2 = (
+    # Rebuild notification_events: add message_text (so retries resend the
+    # exact stored alert after a restart) and an ABANDONED status.
+    "ALTER TABLE notification_events RENAME TO notification_events_v1",
+    """
+    CREATE TABLE notification_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        signal_id TEXT NOT NULL REFERENCES signals (id) ON DELETE CASCADE,
+        channel TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL
+            CHECK (status IN ('PENDING','DELIVERED','FAILED','ABANDONED')),
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        last_attempt_at TEXT,
+        delivered_at TEXT,
+        error_summary TEXT,
+        message_text TEXT
+    )
+    """,
+    "INSERT INTO notification_events (id, signal_id, channel, idempotency_key, "
+    "status, attempt_count, last_attempt_at, delivered_at, error_summary) "
+    "SELECT id, signal_id, channel, idempotency_key, status, attempt_count, "
+    "last_attempt_at, delivered_at, error_summary FROM notification_events_v1",
+    "DROP TABLE notification_events_v1",
+    """
+    CREATE TABLE opportunities (
+        opportunity_id TEXT PRIMARY KEY REFERENCES signals (id) ON DELETE CASCADE,
+        signal_timestamp TEXT NOT NULL,
+        trading_date TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('BUY_CE','BUY_PE')),
+        trading_symbol TEXT NOT NULL,
+        instrument_key TEXT NOT NULL,
+        strike REAL NOT NULL,
+        expiry TEXT NOT NULL,
+        entry_reference REAL NOT NULL,
+        target_price REAL NOT NULL,
+        stop_loss_price REAL NOT NULL,
+        opportunity_score REAL NOT NULL,
+        score_breakdown_json TEXT NOT NULL,
+        market_regime TEXT NOT NULL,
+        setup_type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN
+            ('ACTIVE','TARGET_HIT','STOP_LOSS_HIT','CLOSED_BY_TIME','MANUAL_REVIEW')),
+        outcome_at TEXT,
+        observed_premium REAL,
+        outcome_detail TEXT,
+        CHECK (stop_loss_price > 0 AND stop_loss_price < entry_reference
+               AND entry_reference < target_price),
+        CHECK ((status = 'ACTIVE' AND outcome_at IS NULL)
+               OR (status != 'ACTIVE' AND outcome_at IS NOT NULL))
+    )
+    """,
+    "CREATE INDEX idx_opportunities_status ON opportunities (status)",
+    "CREATE INDEX idx_opportunities_instrument ON opportunities (instrument_key, status)",
+    # The alert terms are permanent once reported.
+    """
+    CREATE TRIGGER opportunities_terms_immutable
+    BEFORE UPDATE ON opportunities
+    WHEN OLD.entry_reference != NEW.entry_reference
+      OR OLD.target_price != NEW.target_price
+      OR OLD.stop_loss_price != NEW.stop_loss_price
+      OR OLD.signal_timestamp != NEW.signal_timestamp
+      OR OLD.trading_symbol != NEW.trading_symbol
+      OR OLD.instrument_key != NEW.instrument_key
+      OR OLD.direction != NEW.direction
+      OR OLD.strike != NEW.strike
+      OR OLD.expiry != NEW.expiry
+    BEGIN
+        SELECT RAISE(ABORT, 'opportunity terms are immutable');
+    END
+    """,
+    # A terminal status can never be overwritten.
+    """
+    CREATE TRIGGER opportunities_terminal_is_final
+    BEFORE UPDATE ON opportunities
+    WHEN OLD.status != 'ACTIVE'
+    BEGIN
+        SELECT RAISE(ABORT, 'terminal opportunity status cannot be overwritten');
+    END
+    """,
+)
+
+_MIGRATIONS: dict[int, tuple[str, ...]] = {1: _SCHEMA_V1, 2: _SCHEMA_V2}
+
+
+class StoreError(Exception):
+    """The operational store is unavailable, invalid or was misused."""
+
+
+class RecordOutcome(enum.Enum):
+    RECORDED = "RECORDED"
+    DUPLICATE = "DUPLICATE"
+    LIMIT_REACHED = "LIMIT_REACHED"
+
+
+def signal_id_for(idempotency_key: str) -> str:
+    """Deterministic signal id so retries and restarts map to one signal."""
+    return "SIG-" + hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:12].upper()
+
+
+def redact(text: str) -> str:
+    for pattern, replacement in _REDACTIONS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def clean_text(value: typing.Any, limit: int = _TEXT_LIMIT) -> str:
+    """Single-line, redacted, length-limited operational text."""
+    return redact(" ".join(str(value).split()))[:limit]
+
+
+def clean_message(value: str) -> str:
+    """Multi-line message body: redacted and bounded, newlines preserved."""
+    text = redact(str(value).strip())
+    if not text:
+        raise StoreError("message text must not be empty")
+    if len(text) > MESSAGE_TEXT_LIMIT:
+        raise StoreError(f"message text exceeds {MESSAGE_TEXT_LIMIT} characters")
+    return text
+
+
+@dataclasses.dataclass(frozen=True)
+class OpportunityDraft:
+    """Extra facts persisted with an actionable signal (Phase 11).
+
+    `alert_text` is the exact Telegram message; storing it lets delivery
+    retries and restarts resend identical content without rebuilding it.
+    """
+
+    market_regime: str
+    score_breakdown: typing.Mapping[str, typing.Any]
+    alert_text: str
+
+
+def _validate_details(details: typing.Mapping[str, typing.Any] | None) -> str:
+    if not details:
+        return "{}"
+    clean: dict[str, typing.Any] = {}
+    for key, value in details.items():
+        if key not in ALLOWED_DETAIL_KEYS:
+            raise StoreError(
+                f"event detail key {key!r} is not an approved operational field"
+            )
+        if isinstance(value, str):
+            clean[key] = clean_text(value)
+        elif value is None or isinstance(value, (bool, int, float)):
+            clean[key] = value
+        else:
+            raise StoreError(
+                f"event detail {key!r} must be a short scalar, not {type(value).__name__}"
+            )
+    return json.dumps(clean, sort_keys=True)
+
+
+class OperationalStore:
+    def __init__(self, path: str):
+        self._path = path
+        self._lock = threading.RLock()
+        try:
+            if path != ":memory:":
+                parent = os.path.dirname(os.path.abspath(path))
+                os.makedirs(parent, exist_ok=True)
+            self._conn = sqlite3.connect(
+                path, check_same_thread=False, isolation_level=None, timeout=10.0
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            if path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn.execute("PRAGMA synchronous = FULL")
+            self._initialize_schema()
+        except (sqlite3.Error, OSError) as exc:
+            raise StoreError(f"cannot open operational store {path!r}: {exc}") from exc
+
+    # ------------------------------------------------------------ lifecycle
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+
+    @contextlib.contextmanager
+    def _tx(self) -> typing.Iterator[sqlite3.Connection]:
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as exc:
+                raise StoreError(f"cannot begin transaction: {exc}") from exc
+            try:
+                yield self._conn
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
+
+    def _initialize_schema(self) -> None:
+        current = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        if current > SCHEMA_VERSION:
+            raise StoreError(
+                f"database schema version {current} is newer than this "
+                f"application supports ({SCHEMA_VERSION}); refusing to open"
+            )
+        if current == SCHEMA_VERSION:
+            return
+        if current > 0 and self._path != ":memory:":
+            # Fold the WAL into the main file first so the copy is complete.
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            shutil.copyfile(self._path, f"{self._path}.bak-v{current}")
+        for version in range(current + 1, SCHEMA_VERSION + 1):
+            with self._tx() as conn:
+                for statement in _MIGRATIONS[version]:
+                    conn.execute(statement)
+                conn.execute(f"PRAGMA user_version = {int(version)}")
+
+    # ------------------------------------------------------------ inspection
+    def schema_version(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+
+    def table_names(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            ).fetchall()
+        return [row["name"] for row in rows]
+
+    def column_names(self, table: str) -> list[str]:
+        if table not in ALLOWED_TABLES:
+            raise StoreError(f"unknown table {table!r}")
+        with self._lock:
+            rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return [row["name"] for row in rows]
+
+    def row_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        with self._lock:
+            for table in sorted(ALLOWED_TABLES - {"sqlite_sequence"}):
+                counts[table] = int(
+                    self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                )
+        return counts
+
+    def size_bytes(self) -> int | None:
+        if self._path == ":memory:" or not os.path.exists(self._path):
+            return None
+        return os.path.getsize(self._path)
+
+    # --------------------------------------------------------- daily state
+    def trades_today(self, trading_date: dt.date) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT actual_trade_count FROM daily_state WHERE trading_date = ?",
+                (trading_date.isoformat(),),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    # ------------------------------------------------------------- signals
+    def is_duplicate(self, idempotency_key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM signals WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+        return row is not None
+
+    def active_entry_reference(self, instrument_key: str) -> float | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT entry_reference FROM signals WHERE instrument_key = ? "
+                "AND status = 'ACTIVE' ORDER BY created_at DESC, id DESC LIMIT 1",
+                (instrument_key,),
+            ).fetchone()
+        return float(row[0]) if row else None
+
+    def record_signal(
+        self,
+        decision: typing.Any,
+        max_daily_trades: int,
+        opportunity: OpportunityDraft | None = None,
+    ) -> tuple[RecordOutcome, str | None]:
+        """Atomically persist an actionable signal and advance the counter.
+
+        With an `opportunity` draft the SAME transaction also stores the
+        ACTIVE opportunity (original entry/target/stop-loss) and the PENDING
+        Telegram alert row, so a reported opportunity can never exist
+        without its record and a record can never exist without its alert.
+        """
+        plan = getattr(decision, "plan", None)
+        key = getattr(decision, "idempotency_key", None)
+        if not getattr(decision, "actionable", False) or plan is None or not key:
+            raise StoreError(
+                "only actionable decisions with a plan and idempotency key "
+                "can be recorded"
+            )
+        summary = getattr(decision, "score_summary", None) or {}
+        for required in ("normalized_score", "band", "coverage_percent"):
+            if required not in summary:
+                raise StoreError(f"score summary lacks {required!r}")
+        signal_id = signal_id_for(key)
+        trading_date = decision.trading_date.isoformat()
+        created_at = decision.decided_at.isoformat()
+        direction = "BULLISH" if plan.option_type == "CE" else "BEARISH"
+        breakdown_json = alert_text = None
+        if opportunity is not None:
+            for field_name in ("target_premium", "stop_loss_premium"):
+                if getattr(plan, field_name, None) is None:
+                    raise StoreError(f"plan lacks {field_name}; cannot record opportunity")
+            breakdown_json = json.dumps(
+                opportunity.score_breakdown, sort_keys=True, separators=(",", ":")
+            )
+            if len(breakdown_json) > SCORE_BREAKDOWN_LIMIT:
+                raise StoreError("score breakdown exceeds the allowed size")
+            if not clean_text(opportunity.market_regime):
+                raise StoreError("opportunity requires a market regime")
+            alert_text = clean_message(opportunity.alert_text)
+        try:
+            with self._tx() as conn:
+                if conn.execute(
+                    "SELECT 1 FROM signals WHERE idempotency_key = ?", (key,)
+                ).fetchone():
+                    return RecordOutcome.DUPLICATE, signal_id
+                row = conn.execute(
+                    "SELECT actual_trade_count FROM daily_state WHERE trading_date = ?",
+                    (trading_date,),
+                ).fetchone()
+                if (int(row[0]) if row else 0) >= max_daily_trades:
+                    return RecordOutcome.LIMIT_REACHED, None
+                conn.execute(
+                    "INSERT INTO signals (id, idempotency_key, created_at, "
+                    "trading_date, direction, setup_type, instrument_key, "
+                    "option_symbol, expiry, strike, option_type, "
+                    "opportunity_score, score_band, score_coverage, "
+                    "entry_reference, invalidation_reference, exit_plan, status) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE')",
+                    (
+                        signal_id, key, created_at, trading_date, direction,
+                        clean_text(decision.setup_type or "UNKNOWN"),
+                        plan.instrument_key,
+                        clean_text(plan.trading_symbol),
+                        plan.expiry.isoformat(), float(plan.strike),
+                        plan.option_type,
+                        float(summary["normalized_score"]),
+                        clean_text(summary["band"]),
+                        float(summary["coverage_percent"]),
+                        float(plan.entry_reference_ask),
+                        float(plan.spot_invalidation),
+                        clean_text(plan.exit_logic, 500),
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO daily_state (trading_date, actual_trade_count, "
+                    "updated_at) VALUES (?, 1, ?) ON CONFLICT(trading_date) DO "
+                    "UPDATE SET actual_trade_count = actual_trade_count + 1, "
+                    "updated_at = excluded.updated_at",
+                    (trading_date, created_at),
+                )
+                conn.execute(
+                    "INSERT INTO signal_events (signal_id, event_type, event_at, "
+                    "details_json) VALUES (?, 'CREATED', ?, ?)",
+                    (signal_id, created_at, _validate_details({"to_status": "ACTIVE"})),
+                )
+                if opportunity is not None:
+                    conn.execute(
+                        "INSERT INTO opportunities (opportunity_id, signal_timestamp, "
+                        "trading_date, direction, trading_symbol, instrument_key, "
+                        "strike, expiry, entry_reference, target_price, "
+                        "stop_loss_price, opportunity_score, score_breakdown_json, "
+                        "market_regime, setup_type, status) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE')",
+                        (
+                            signal_id, created_at, trading_date,
+                            f"BUY_{plan.option_type}",
+                            clean_text(plan.trading_symbol), plan.instrument_key,
+                            float(plan.strike), plan.expiry.isoformat(),
+                            float(plan.entry_reference_ask),
+                            float(plan.target_premium),
+                            float(plan.stop_loss_premium),
+                            float(summary["normalized_score"]),
+                            breakdown_json,
+                            clean_text(opportunity.market_regime),
+                            clean_text(decision.setup_type or "UNKNOWN"),
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO notification_events (signal_id, channel, "
+                        "idempotency_key, status, attempt_count, message_text) "
+                        "VALUES (?, 'telegram', ?, 'PENDING', 0, ?)",
+                        (signal_id, f"alert:{signal_id}", alert_text),
+                    )
+        except sqlite3.IntegrityError as exc:
+            # Only a lost race on the unique signal key is a duplicate. Any
+            # other constraint failure (e.g. target/stop ordering) is a real
+            # error and must never be mistaken for a harmless duplicate.
+            if "signals.idempotency_key" in str(exc) or "signals.id" in str(exc):
+                return RecordOutcome.DUPLICATE, signal_id
+            raise StoreError(f"could not record signal: {exc}") from exc
+        except sqlite3.Error as exc:
+            raise StoreError(f"could not record signal: {exc}") from exc
+        return RecordOutcome.RECORDED, signal_id
+
+    def close_signal(
+        self,
+        instrument_key: str,
+        closed_at: dt.datetime,
+        reason: str = "closed",
+    ) -> int:
+        """Close ACTIVE signals on an instrument; returns how many closed."""
+        closed = 0
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM signals WHERE instrument_key = ? AND status = 'ACTIVE'",
+                (instrument_key,),
+            ).fetchall()
+            for row in rows:
+                conn.execute("UPDATE signals SET status = 'CLOSED' WHERE id = ?", (row["id"],))
+                conn.execute(
+                    "INSERT INTO signal_events (signal_id, event_type, event_at, "
+                    "details_json) VALUES (?, 'CLOSED', ?, ?)",
+                    (
+                        row["id"], closed_at.isoformat(),
+                        _validate_details(
+                            {"from_status": "ACTIVE", "to_status": "CLOSED",
+                             "reason": reason}
+                        ),
+                    ),
+                )
+                closed += 1
+        return closed
+
+    def get_signal(self, signal_id: str) -> dict[str, typing.Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM signals WHERE id = ?", (signal_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def signals_for_date(self, trading_date: dt.date) -> list[dict[str, typing.Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM signals WHERE trading_date = ? ORDER BY created_at, id",
+                (trading_date.isoformat(),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def signal_events(self, signal_id: str) -> list[dict[str, typing.Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM signal_events WHERE signal_id = ? ORDER BY id",
+                (signal_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def add_signal_event(
+        self,
+        signal_id: str,
+        event_type: str,
+        event_at: dt.datetime,
+        details: typing.Mapping[str, typing.Any] | None = None,
+    ) -> None:
+        payload = _validate_details(details)
+        with self._tx() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM signals WHERE id = ?", (signal_id,)
+            ).fetchone():
+                raise StoreError(f"unknown signal {signal_id!r}")
+            conn.execute(
+                "INSERT INTO signal_events (signal_id, event_type, event_at, "
+                "details_json) VALUES (?, ?, ?, ?)",
+                (signal_id, clean_text(event_type, 50), event_at.isoformat(), payload),
+            )
+
+    # ------------------------------------------------------- notifications
+    def ensure_notification(
+        self,
+        signal_id: str,
+        channel: str,
+        idempotency_key: str,
+        message_text: str | None = None,
+    ) -> dict[str, typing.Any]:
+        """Create the delivery row once; repeated calls return the same row."""
+        body = clean_message(message_text) if message_text is not None else None
+        with self._tx() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM signals WHERE id = ?", (signal_id,)
+            ).fetchone():
+                raise StoreError(f"unknown signal {signal_id!r}")
+            conn.execute(
+                "INSERT OR IGNORE INTO notification_events (signal_id, channel, "
+                "idempotency_key, status, attempt_count, message_text) "
+                "VALUES (?, ?, ?, 'PENDING', 0, ?)",
+                (signal_id, clean_text(channel, 50), idempotency_key, body),
+            )
+            row = conn.execute(
+                "SELECT * FROM notification_events WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+        return dict(row)
+
+    def record_notification_attempt(
+        self,
+        idempotency_key: str,
+        success: bool,
+        attempted_at: dt.datetime,
+        error_summary: str | None = None,
+    ) -> dict[str, typing.Any]:
+        """Record one delivery attempt; a DELIVERED row is never regressed."""
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM notification_events WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if row is None:
+                raise StoreError(f"unknown notification {idempotency_key!r}")
+            if row["status"] == "DELIVERED":
+                return dict(row)
+            stamp = attempted_at.isoformat()
+            if success:
+                conn.execute(
+                    "UPDATE notification_events SET status='DELIVERED', "
+                    "attempt_count = attempt_count + 1, last_attempt_at = ?, "
+                    "delivered_at = ?, error_summary = NULL WHERE id = ?",
+                    (stamp, stamp, row["id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE notification_events SET status='FAILED', "
+                    "attempt_count = attempt_count + 1, last_attempt_at = ?, "
+                    "error_summary = ? WHERE id = ?",
+                    (stamp, clean_text(error_summary or "unknown error"), row["id"]),
+                )
+            updated = conn.execute(
+                "SELECT * FROM notification_events WHERE id = ?", (row["id"],)
+            ).fetchone()
+        return dict(updated)
+
+    def pending_notifications(self) -> list[dict[str, typing.Any]]:
+        """Rows still awaiting delivery (PENDING or FAILED, not ABANDONED)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM notification_events WHERE status IN "
+                "('PENDING','FAILED') ORDER BY id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_notification(self, idempotency_key: str) -> dict[str, typing.Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM notification_events WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def abandon_notification(
+        self, idempotency_key: str, reason: str, at: dt.datetime
+    ) -> bool:
+        """Stop retrying a notification; a DELIVERED row is never changed."""
+        with self._tx() as conn:
+            cursor = conn.execute(
+                "UPDATE notification_events SET status = 'ABANDONED', "
+                "error_summary = ?, last_attempt_at = ? WHERE idempotency_key = ? "
+                "AND status IN ('PENDING','FAILED')",
+                (clean_text(reason), at.isoformat(), idempotency_key),
+            )
+            return cursor.rowcount == 1
+
+    def notification_counts(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS n FROM notification_events GROUP BY status"
+            ).fetchall()
+        counts = {"PENDING": 0, "DELIVERED": 0, "FAILED": 0, "ABANDONED": 0}
+        counts.update({row["status"]: int(row["n"]) for row in rows})
+        return counts
+
+    # ------------------------------------------------------- opportunities
+    def get_opportunity(self, opportunity_id: str) -> dict[str, typing.Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM opportunities WHERE opportunity_id = ?",
+                (opportunity_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def active_opportunities(self) -> list[dict[str, typing.Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM opportunities WHERE status = 'ACTIVE' "
+                "ORDER BY signal_timestamp, opportunity_id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_opportunities(
+        self, status: str | None = None, limit: int = 20
+    ) -> list[dict[str, typing.Any]]:
+        query = "SELECT * FROM opportunities"
+        params: list[typing.Any] = []
+        if status is not None:
+            query += " WHERE status = ?"
+            params.append(status)
+        query += " ORDER BY signal_timestamp DESC, opportunity_id LIMIT ?"
+        params.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def opportunity_counts(self) -> dict[str, int]:
+        """Basic operational report: totals per status (no analytics)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS n FROM opportunities GROUP BY status"
+            ).fetchall()
+        by_status = {row["status"]: int(row["n"]) for row in rows}
+        return {
+            "total": sum(by_status.values()),
+            "active": by_status.get(OPPORTUNITY_ACTIVE, 0),
+            "target_hit": by_status.get(OPPORTUNITY_TARGET_HIT, 0),
+            "stop_loss_hit": by_status.get(OPPORTUNITY_STOP_LOSS_HIT, 0),
+            "closed_by_time": by_status.get(OPPORTUNITY_CLOSED_BY_TIME, 0),
+            "manual_review": by_status.get(OPPORTUNITY_MANUAL_REVIEW, 0),
+        }
+
+    def finalize_opportunity(
+        self,
+        opportunity_id: str,
+        status: str,
+        outcome_at: dt.datetime,
+        observed_premium: float | None,
+        detail: str,
+        outcome_message: str | None = None,
+    ) -> bool:
+        """Move an ACTIVE opportunity to a terminal status exactly once.
+
+        The conditional UPDATE (status = 'ACTIVE') makes concurrent or repeated
+        finalization a no-op that returns False. In the same transaction the
+        signal slot is released and, when `outcome_message` is given, the
+        single outcome notification row is created - so one outcome yields at
+        most one notification, whatever the retries or restarts.
+        """
+        if status not in TERMINAL_OPPORTUNITY_STATUSES:
+            raise StoreError(f"{status!r} is not a terminal opportunity status")
+        message = clean_message(outcome_message) if outcome_message else None
+        stamp = outcome_at.isoformat()
+        with self._tx() as conn:
+            cursor = conn.execute(
+                "UPDATE opportunities SET status = ?, outcome_at = ?, "
+                "observed_premium = ?, outcome_detail = ? "
+                "WHERE opportunity_id = ? AND status = 'ACTIVE'",
+                (
+                    status, stamp,
+                    None if observed_premium is None else float(observed_premium),
+                    clean_text(detail), opportunity_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return False
+            conn.execute(
+                "UPDATE signals SET status = 'CLOSED' WHERE id = ? AND status = 'ACTIVE'",
+                (opportunity_id,),
+            )
+            conn.execute(
+                "INSERT INTO signal_events (signal_id, event_type, event_at, "
+                "details_json) VALUES (?, 'OUTCOME', ?, ?)",
+                (
+                    opportunity_id, stamp,
+                    _validate_details(
+                        {"from_status": "ACTIVE", "to_status": status,
+                         "reason": detail}
+                    ),
+                ),
+            )
+            if message is not None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO notification_events (signal_id, channel, "
+                    "idempotency_key, status, attempt_count, message_text) "
+                    "VALUES (?, 'telegram', ?, 'PENDING', 0, ?)",
+                    (opportunity_id, f"outcome:{opportunity_id}:{status}", message),
+                )
+            return True
+
+    # ------------------------------------------------- data-quality events
+    def record_data_quality_event(
+        self,
+        event_at: dt.datetime,
+        event_type: str,
+        severity: str,
+        summary: str,
+        instrument_key: str | None = None,
+    ) -> None:
+        if severity not in SEVERITIES:
+            raise StoreError(f"severity must be one of {SEVERITIES}")
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO data_quality_events (event_at, instrument_key, "
+                "event_type, severity, summary) VALUES (?, ?, ?, ?, ?)",
+                (
+                    event_at.isoformat(), instrument_key,
+                    clean_text(event_type, 60), severity,
+                    clean_text(summary, _SUMMARY_LIMIT),
+                ),
+            )
+
+    def data_quality_events(self, limit: int = 50) -> list[dict[str, typing.Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM data_quality_events ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------ retention
+    def cleanup(
+        self,
+        now: dt.datetime,
+        event_retention_days: int,
+        signal_retention_days: int,
+    ) -> dict[str, int]:
+        """Prune old operational rows; active signals are never removed."""
+        if event_retention_days < 1 or signal_retention_days < event_retention_days:
+            raise StoreError(
+                "retention must satisfy 1 <= event days <= signal days"
+            )
+        event_cutoff = (now - dt.timedelta(days=event_retention_days)).isoformat()
+        signal_cutoff_date = (
+            now.date() - dt.timedelta(days=signal_retention_days)
+        ).isoformat()
+        removed: dict[str, int] = {}
+        with self._tx() as conn:
+            removed["data_quality_events"] = conn.execute(
+                "DELETE FROM data_quality_events WHERE datetime(event_at) < datetime(?)",
+                (event_cutoff,),
+            ).rowcount
+            removed["notification_events"] = conn.execute(
+                "DELETE FROM notification_events WHERE status = 'DELIVERED' "
+                "AND datetime(delivered_at) < datetime(?)",
+                (event_cutoff,),
+            ).rowcount
+            removed["signal_events"] = conn.execute(
+                "DELETE FROM signal_events WHERE datetime(event_at) < datetime(?) "
+                "AND signal_id IN (SELECT id FROM signals WHERE status = 'CLOSED')",
+                (event_cutoff,),
+            ).rowcount
+            removed["signals"] = conn.execute(
+                "DELETE FROM signals WHERE status = 'CLOSED' AND trading_date < ?",
+                (signal_cutoff_date,),
+            ).rowcount
+            removed["daily_state"] = conn.execute(
+                "DELETE FROM daily_state WHERE trading_date < ?",
+                (signal_cutoff_date,),
+            ).rowcount
+        return removed

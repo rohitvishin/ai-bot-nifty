@@ -1,0 +1,39 @@
+# Start:   docker compose up -d --build
+# Logs:    docker compose logs -f
+# Stop:    docker compose down          (the data volume is kept)
+#
+# Secrets come from ./.env (copy .env.example first). They are passed to the
+# container at start-up only; they are never copied into the image.
+services:
+  engine:
+    build: .
+    image: nifty-signal-engine:latest
+    container_name: nifty-signal-engine
+    env_file: .env
+    environment:
+      # Container paths override any host paths that may be present in .env.
+      OPERATIONAL_DB_PATH: /data/operational.sqlite3
+      LOG_DIR: /data/logs
+      TZ: Asia/Kolkata
+    volumes:
+      # SQLite operational store, rotating log files and heartbeat.
+      - engine-data:/data
+    restart: unless-stopped
+    init: true                # reap zombies, forward signals
+    stop_grace_period: 40s    # feed + dispatcher threads join within 15s each
+    # No ports are published: the engine only makes outbound connections.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:                  # bound the container log size on disk
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  engine-data:

@@ -1,0 +1,15 @@
+# NIFTY CE/PE Signal Engine - Phase 0 dependencies (bounded).
+# Keep this list minimal; add packages only when a phase requires them.
+python-dotenv>=1.0,<2.0
+requests>=2.32,<3.0
+pandas>=2.2,<3.0
+numpy>=2.0,<3.0
+websockets>=13.0,<16.0
+protobuf>=4.25,<7.0
+pytest>=8.0,<9.0
+
+# NOTE: The Upstox SDK was intentionally NOT added. Phase 1 verified the
+# current official REST endpoints (user/profile, instruments/search,
+# option/contract, v3 market-quote/ltp) and uses `requests` directly with a
+# typed wrapper in broker/upstox_client.py. Re-evaluate the SDK only if an
+# endpoint requirement cannot be met over documented REST.

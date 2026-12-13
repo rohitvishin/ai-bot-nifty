@@ -1,0 +1,26 @@
+# Never bake secrets, local state or caches into the image.
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+.git/
+.gitignore
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3.bak-*
+*.db
+logs/
+*.log
+.DS_Store
+.idea/
+.vscode/
+Dockerfile
+docker-compose.yml
+.dockerignore
