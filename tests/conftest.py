@@ -69,6 +69,37 @@ def make_assessment() -> ContractAssessment:
     )
 
 
+@pytest.fixture(autouse=True)
+def telegram_outbox(monkeypatch):
+    """Guarantee tests never reach the real Telegram API.
+
+    `main.TelegramClient` is replaced by a recorder (messages land in the
+    returned list) and `requests.post` is blocked outright. Tests of the real
+    client inject their own mocked `post`, so they are unaffected.
+    """
+    import requests
+
+    import main as app_main
+    from notifications.telegram_bot import SendResult
+
+    sent: list[str] = []
+
+    class RecordingTelegramClient:
+        def __init__(self, bot_token, chat_id, timeout=10.0, post=None):
+            pass
+
+        def send_message(self, text):
+            sent.append(text)
+            return SendResult(ok=True, message_id=len(sent))
+
+    def blocked_post(*args, **kwargs):
+        raise AssertionError("tests must not make real HTTP requests")
+
+    monkeypatch.setattr(app_main, "TelegramClient", RecordingTelegramClient)
+    monkeypatch.setattr(requests, "post", blocked_post)
+    return sent
+
+
 @pytest.fixture()
 def bundle():
     candidate = StubCandidate()

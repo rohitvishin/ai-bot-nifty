@@ -117,6 +117,68 @@ Operating notes:
 - Set `TELEGRAM_SEND_ENABLED=false` in `.env` for a dry run that stores
   alerts without sending them.
 
+## Install on a VPS with Docker
+
+Needs Docker Engine with Compose v2 on the VPS. The engine opens no ports,
+so it does not conflict with other containers, and no domain or reverse
+proxy is needed.
+
+1. **Copy the project** (from your computer). It is not a git repo, so use
+   rsync; this skips the local venv, database and logs:
+
+   ```bash
+   rsync -av --exclude .venv --exclude data --exclude logs \
+     --exclude __pycache__ --exclude .pytest_cache \
+     nifty-signal-engine/ user@VPS_IP:~/nifty-signal-engine/
+   ```
+
+   If you do not copy `.env`, create it on the VPS with
+   `cp .env.example .env` and fill in the three secrets.
+
+2. **Protect secrets and check the clock** (on the VPS):
+
+   ```bash
+   cd ~/nifty-signal-engine
+   chmod 600 .env
+   timedatectl          # "System clock synchronized: yes"
+                        # otherwise: sudo timedatectl set-ntp true
+   ```
+
+3. **Whitelist the VPS public IP** in the Upstox app settings if Upstox
+   calls fail with auth/IP errors.
+
+4. **Build and validate** (build on the VPS; an image built on an Apple
+   Silicon Mac is arm64 and will not run on an x86 VPS):
+
+   ```bash
+   docker compose build
+   docker compose run --rm engine python main.py --check-config
+   ```
+
+5. **Dry run first (recommended).** Set `TELEGRAM_SEND_ENABLED=false` in
+   `.env`, then:
+
+   ```bash
+   docker compose up -d
+   docker compose ps                                   # "healthy" after ~20s
+   docker compose logs -f --tail 100
+   docker compose exec engine python main.py --store-status
+   ```
+
+   After one market session, set `TELEGRAM_SEND_ENABLED=true` and apply it
+   with `docker compose up -d --force-recreate`.
+
+6. **Run for real.** Start the engine before 09:15 IST: candle warm-up takes
+   about 60 minutes and is lost on every restart. Containers restart
+   automatically after a crash or VPS reboot (`restart: unless-stopped`).
+
+Updating after code changes: rsync again, then `docker compose up -d --build`.
+Stopping: `docker compose stop` (sends the Telegram stop notice) or
+`docker compose down` (data volume is kept).
+
+Before relying on it, note the token expiry date (no warning is sent) and
+keep an eye on disk space; automatic disk monitoring is not implemented yet.
+
 ## Setup without Docker (Python 3.12+)
 
 ```bash
@@ -229,6 +291,9 @@ scoring -> contract selection -> risk gates -> signal -> Telegram.
 | RISK_MAX_SPOT_DRIFT_POINTS | no | 25 | Refuse to chase beyond this drift from the trigger |
 | TELEGRAM_SEND_ENABLED | no | true | false = store alerts but do not send (dry run) |
 | TELEGRAM_MAX_ALERT_AGE_SECONDS | no | 600 | Entry alerts older than this are abandoned, never sent late |
+| TELEGRAM_LIFECYCLE_NOTICES | no | true | Send Telegram notices for engine start/stop and market open/close |
+| MARKET_STATUS_EXCHANGE | no | NFO | Exchange segment polled for market open/close status |
+| MARKET_STATUS_POLL_SECONDS | no | 30 | Market status poll interval (minimum 5) |
 | TELEGRAM_MAX_ATTEMPTS | no | 8 | Delivery attempts per message before it is abandoned |
 | TELEGRAM_RETRY_BASE_SECONDS / TELEGRAM_RETRY_MAX_SECONDS | no | 5 / 120 | Exponential retry backoff and cap |
 | TELEGRAM_REQUEST_TIMEOUT_SECONDS | no | 10 | HTTP timeout for each Telegram call |
@@ -236,6 +301,21 @@ scoring -> contract selection -> risk gates -> signal -> Telegram.
 | OPPORTUNITY_MAX_PRICE_AGE_SECONDS | no | 30 | Older price observations never trigger an outcome |
 | STORE_EVENT_RETENTION_DAYS | no | 30 | Retention for data-quality events, delivered notifications, closed-signal events |
 | STORE_SIGNAL_RETENTION_DAYS | no | 365 | Retention for closed signal records and daily counters |
+
+## Telegram lifecycle notices
+
+Sent through the same persisted queue as signal alerts (retry, restart recovery).
+
+- Engine started (also says if the previous run did not stop cleanly).
+- Engine stopped: `docker compose stop` / `down` / SIGTERM, feed failure,
+  startup failure (for example an expired token), or unexpected error.
+  Failure stops are limited to one notice per hour to avoid crash-loop spam.
+- Market opened / closed: based on polling `/v2/market/status/<exchange>`.
+  Only a transition seen while running is announced; the first status after
+  a start is a baseline, so a restart never repeats "market closed".
+- A notice older than `TELEGRAM_MAX_ALERT_AGE_SECONDS` is dropped, not sent late.
+- Limits: `kill -9`, OOM kill or power loss cannot announce themselves.
+  Set `TELEGRAM_LIFECYCLE_NOTICES=false` to turn all of these off.
 
 ## Phase roadmap
 

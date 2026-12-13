@@ -83,7 +83,14 @@ class RegimeConfig:
 
 
 @dataclass(frozen=True)
+class MarketConfig:
+    status_exchange: str
+    poll_seconds: float
+
+
+@dataclass(frozen=True)
 class NotifyConfig:
+    lifecycle_notices: bool
     send_enabled: bool
     max_alert_age_seconds: float
     max_attempts: int
@@ -197,6 +204,7 @@ class AppConfig:
     store: StoreConfig
     notify: NotifyConfig
     opportunity: OpportunityConfig
+    market: MarketConfig
     database_path: str
     log_level: str
     log_dir: str
@@ -228,6 +236,9 @@ class AppConfig:
             "risk_max_loss_per_trade": self.risk.max_loss_per_trade,
             "risk_last_entry_time": self.risk.last_entry_time,
             "telegram_send_enabled": self.notify.send_enabled,
+            "telegram_lifecycle_notices": self.notify.lifecycle_notices,
+            "market_status_exchange": self.market.status_exchange,
+            "market_status_poll_seconds": self.market.poll_seconds,
             "telegram_max_alert_age_seconds": self.notify.max_alert_age_seconds,
             "opportunity_close_time": self.opportunity.close_time,
             "opportunity_max_price_age_seconds": self.opportunity.max_price_age_seconds,
@@ -437,6 +448,12 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
         raise ConfigError(
             "OPPORTUNITY_CLOSE_TIME must fall after MARKET_OPEN and not after "
             f"MARKET_CLOSE (got {opportunity_close_time})."
+        )
+    status_exchange = _env_str(env, "MARKET_STATUS_EXCHANGE", "NFO")
+    if not re.fullmatch(r"[A-Z_]{2,12}", status_exchange):
+        raise ConfigError(
+            "MARKET_STATUS_EXCHANGE must be an exchange code such as NFO or NSE "
+            f"(got {status_exchange!r})."
         )
     retry_base = _env_float(
         env, "TELEGRAM_RETRY_BASE_SECONDS", default=5.0, minimum=1.0, maximum=600.0
@@ -686,7 +703,16 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
             event_retention_days=event_retention_days,
             signal_retention_days=signal_retention_days,
         ),
+        market=MarketConfig(
+            status_exchange=status_exchange,
+            poll_seconds=_env_float(
+                env, "MARKET_STATUS_POLL_SECONDS", default=30.0,
+                minimum=5.0, maximum=600.0,
+            ),
+        ),
         notify=NotifyConfig(
+            lifecycle_notices=_env_str(env, "TELEGRAM_LIFECYCLE_NOTICES", "true").lower()
+            in {"1", "true", "yes"},
             send_enabled=_env_str(env, "TELEGRAM_SEND_ENABLED", "true").lower()
             in {"1", "true", "yes"},
             max_alert_age_seconds=_env_float(

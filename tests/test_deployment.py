@@ -223,7 +223,9 @@ def test_unexpected_feed_error_never_kills_the_collector_thread():
     assert health["reconnect_exhausted"] is True and health["connection_state"] == "STOPPED"
 
 
-def test_engine_exits_for_restart_when_the_feed_thread_is_gone(run_config, monkeypatch):
+def test_engine_exits_for_restart_when_the_feed_thread_is_gone(
+    run_config, monkeypatch, telegram_outbox
+):
     """The engine must not keep running (and looking healthy) without a feed."""
     from data.operational_store import OperationalStore
 
@@ -254,6 +256,9 @@ def test_engine_exits_for_restart_when_the_feed_thread_is_gone(run_config, monke
         def connection_state(self):
             return "STOPPED"
 
+        def note_market_statuses(self, statuses):
+            return None
+
         def health_snapshot(self):
             return {"reconnect_exhausted": True}
 
@@ -266,5 +271,10 @@ def test_engine_exits_for_restart_when_the_feed_thread_is_gone(run_config, monke
     assert not os.path.exists(os.path.join(run_config.log_dir, app_main.HEARTBEAT_FILENAME))
     store = OperationalStore(run_config.database_path)
     events = [e["event_type"] for e in store.data_quality_events()]
-    assert "FEED_COLLECTOR_STOPPED" in events
+    assert "FEED_COLLECTOR_STOPPED" in events and "ENGINE_STOPPED" in events
     store.close()
+    # The stop is announced on Telegram, with the right reason, before exit.
+    stopped = [m for m in telegram_outbox if "ENGINE STOPPED" in m]
+    assert len(stopped) == 1
+    assert "Market-data feed stopped after repeated reconnect failures" in stopped[0]
+    assert "Signals today: 0/2" in stopped[0]

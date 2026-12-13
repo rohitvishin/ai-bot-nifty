@@ -64,7 +64,7 @@ def db_path(tmp_path):
 
 # ------------------------------------------------------------------ schema
 def test_schema_contains_only_approved_tables_and_guide_columns(store):
-    assert store.schema_version() == SCHEMA_VERSION == 2
+    assert store.schema_version() == SCHEMA_VERSION == 3
     assert set(store.table_names()) <= ALLOWED_TABLES
     assert set(store.table_names()) >= {
         "signals", "signal_events", "notification_events", "daily_state",
@@ -81,7 +81,7 @@ def test_schema_contains_only_approved_tables_and_guide_columns(store):
     assert set(store.column_names("notification_events")) == {
         "id", "signal_id", "channel", "idempotency_key", "status",
         "attempt_count", "last_attempt_at", "delivered_at", "error_summary",
-        "message_text"}
+        "message_text", "created_at"}
     assert set(store.column_names("opportunities")) == {
         "opportunity_id", "signal_timestamp", "trading_date", "direction",
         "trading_symbol", "instrument_key", "strike", "expiry",

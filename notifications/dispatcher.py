@@ -28,6 +28,7 @@ from notifications.message_formatter import PlaceholderError, assert_message_saf
 logger = logging.getLogger("nifty-signal-engine.notifications")
 
 ALERT_PREFIX = "alert:"
+SYSTEM_PREFIX = "system:"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,18 +103,17 @@ class NotificationDispatcher:
             self._store.abandon_notification(key, "abandoned: no stored message text", now)
             return DispatchResult(key, "ABANDONED", "no message text")
 
-        if key.startswith(ALERT_PREFIX):
-            signal = self._store.get_signal(current["signal_id"])
-            created = dt.datetime.fromisoformat(signal["created_at"]) if signal else None
+        if key.startswith(ALERT_PREFIX) or key.startswith(SYSTEM_PREFIX):
+            created = self._created_at(current, key)
             if created is not None and (now - created).total_seconds() > settings.max_alert_age_seconds:
                 self._store.abandon_notification(
                     key,
-                    f"abandoned: alert older than {settings.max_alert_age_seconds:g}s "
+                    f"abandoned: message older than {settings.max_alert_age_seconds:g}s "
                     "was not sent late",
                     now,
                 )
-                logger.error("Entry alert %s expired undelivered", key)
-                return DispatchResult(key, "ABANDONED", "alert too old to send")
+                logger.error("Time-sensitive message %s expired undelivered", key)
+                return DispatchResult(key, "ABANDONED", "message too old to send")
 
         try:
             assert_message_safe(text)
@@ -143,6 +143,23 @@ class NotificationDispatcher:
             self._retry_after[key] = now + dt.timedelta(seconds=result.retry_after_seconds)
         logger.warning("Notification %s failed (will retry): %s", key, result.error)
         return DispatchResult(key, "FAILED", result.error or "send failed")
+
+    def _created_at(self, row: dict[str, typing.Any], key: str) -> dt.datetime | None:
+        """When the message became relevant: its signal time for alerts, else its own."""
+        if key.startswith(ALERT_PREFIX) and row.get("signal_id"):
+            signal = self._store.get_signal(row["signal_id"])
+            if signal:
+                return dt.datetime.fromisoformat(signal["created_at"])
+        stamp = row.get("created_at")
+        return dt.datetime.fromisoformat(stamp) if stamp else None
+
+    def flush(self) -> list[DispatchResult]:
+        """One immediate delivery pass (used at shutdown, after threads stop)."""
+        try:
+            return self.run_once()
+        except Exception:
+            logger.exception("Final notification flush failed")
+            return []
 
     def _due_at(self, row: dict[str, typing.Any]) -> dt.datetime:
         settings = self._settings

@@ -22,6 +22,7 @@ Behaviour rules implemented here:
 
 from __future__ import annotations
 
+import re
 import time
 import typing
 
@@ -249,6 +250,15 @@ class UpstoxClient:
         if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
             raise UpstoxApiError(200, None, "option contract payload was malformed")
         return typing.cast(list[dict], data)
+
+    def get_exchange_status(self, exchange: str) -> dict:
+        """Market status for an exchange code such as NFO or NSE."""
+        if not re.fullmatch(r"[A-Z_]{2,12}", exchange or ""):
+            raise ValueError(f"invalid exchange code {exchange!r}")
+        data = self._request(f"/market/status/{exchange}", None)
+        if not isinstance(data, dict) or not isinstance(data.get("status"), str):
+            raise UpstoxApiError(200, None, "exchange status payload was malformed")
+        return data
 
     def get_ltp(self, instrument_keys: list[str]) -> dict:
         """Last-traded-price quotes keyed by instrument key."""

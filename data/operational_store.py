@@ -38,7 +38,7 @@ import sqlite3
 import threading
 import typing
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 ALLOWED_TABLES = frozenset(
     {
@@ -232,7 +232,38 @@ _SCHEMA_V2 = (
     """,
 )
 
-_MIGRATIONS: dict[int, tuple[str, ...]] = {1: _SCHEMA_V1, 2: _SCHEMA_V2}
+_SCHEMA_V3 = (
+    # Lifecycle notices (engine start/stop, market open/close) are not tied to
+    # a signal: signal_id becomes nullable, and created_at lets the dispatcher
+    # refuse to send a stale notice late.
+    "ALTER TABLE notification_events RENAME TO notification_events_v2",
+    """
+    CREATE TABLE notification_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        signal_id TEXT REFERENCES signals (id) ON DELETE CASCADE,
+        channel TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL
+            CHECK (status IN ('PENDING','DELIVERED','FAILED','ABANDONED')),
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        last_attempt_at TEXT,
+        delivered_at TEXT,
+        error_summary TEXT,
+        message_text TEXT,
+        created_at TEXT
+    )
+    """,
+    "INSERT INTO notification_events (id, signal_id, channel, idempotency_key, "
+    "status, attempt_count, last_attempt_at, delivered_at, error_summary, "
+    "message_text) SELECT id, signal_id, channel, idempotency_key, status, "
+    "attempt_count, last_attempt_at, delivered_at, error_summary, message_text "
+    "FROM notification_events_v2",
+    "DROP TABLE notification_events_v2",
+)
+
+_MIGRATIONS: dict[int, tuple[str, ...]] = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3}
+
+LIFECYCLE_EVENT_TYPES = ("ENGINE_STARTED", "ENGINE_STOPPED")
 
 
 class StoreError(Exception):
@@ -536,9 +567,9 @@ class OperationalStore:
                     )
                     conn.execute(
                         "INSERT INTO notification_events (signal_id, channel, "
-                        "idempotency_key, status, attempt_count, message_text) "
-                        "VALUES (?, 'telegram', ?, 'PENDING', 0, ?)",
-                        (signal_id, f"alert:{signal_id}", alert_text),
+                        "idempotency_key, status, attempt_count, message_text, "
+                        "created_at) VALUES (?, 'telegram', ?, 'PENDING', 0, ?, ?)",
+                        (signal_id, f"alert:{signal_id}", alert_text, created_at),
                     )
         except sqlite3.IntegrityError as exc:
             # Only a lost race on the unique signal key is a duplicate. Any
@@ -695,6 +726,33 @@ class OperationalStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def enqueue_system_notice(
+        self, idempotency_key: str, message_text: str, at: dt.datetime
+    ) -> bool:
+        """Queue a lifecycle notice (no signal). False if the key already exists."""
+        if not idempotency_key.startswith("system:"):
+            raise StoreError("system notice keys must start with 'system:'")
+        body = clean_message(message_text)
+        with self._tx() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO notification_events (signal_id, channel, "
+                "idempotency_key, status, attempt_count, message_text, created_at) "
+                "VALUES (NULL, 'telegram', ?, 'PENDING', 0, ?, ?)",
+                (idempotency_key, body, at.isoformat()),
+            )
+            return cursor.rowcount == 1
+
+    def latest_lifecycle_event(self) -> str | None:
+        """Most recent ENGINE_STARTED / ENGINE_STOPPED event type, if any."""
+        marks = ",".join("?" for _ in LIFECYCLE_EVENT_TYPES)
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT event_type FROM data_quality_events WHERE event_type IN "
+                f"({marks}) ORDER BY id DESC LIMIT 1",
+                LIFECYCLE_EVENT_TYPES,
+            ).fetchone()
+        return row["event_type"] if row else None
+
     def get_notification(self, idempotency_key: str) -> dict[str, typing.Any] | None:
         with self._lock:
             row = self._conn.execute(
@@ -824,9 +882,9 @@ class OperationalStore:
             if message is not None:
                 conn.execute(
                     "INSERT OR IGNORE INTO notification_events (signal_id, channel, "
-                    "idempotency_key, status, attempt_count, message_text) "
-                    "VALUES (?, 'telegram', ?, 'PENDING', 0, ?)",
-                    (opportunity_id, f"outcome:{opportunity_id}:{status}", message),
+                    "idempotency_key, status, attempt_count, message_text, "
+                    "created_at) VALUES (?, 'telegram', ?, 'PENDING', 0, ?, ?)",
+                    (opportunity_id, f"outcome:{opportunity_id}:{status}", message, stamp),
                 )
             return True
 
@@ -884,6 +942,11 @@ class OperationalStore:
             removed["notification_events"] = conn.execute(
                 "DELETE FROM notification_events WHERE status = 'DELIVERED' "
                 "AND datetime(delivered_at) < datetime(?)",
+                (event_cutoff,),
+            ).rowcount
+            removed["system_notices"] = conn.execute(
+                "DELETE FROM notification_events WHERE signal_id IS NULL "
+                "AND datetime(created_at) < datetime(?)",
                 (event_cutoff,),
             ).rowcount
             removed["signal_events"] = conn.execute(

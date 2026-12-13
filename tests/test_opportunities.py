@@ -242,7 +242,7 @@ def test_abandon_notification_never_touches_delivered_rows(bundle, store):
 
 
 # ------------------------------------------------------------- migration
-def test_v1_database_migrates_to_v2_with_backup_and_preserved_rows(tmp_path):
+def test_v1_database_migrates_to_current_with_backup_and_preserved_rows(tmp_path):
     path = str(tmp_path / "legacy.sqlite3")
     raw = sqlite3.connect(path)
     raw.execute("PRAGMA journal_mode = WAL")
@@ -261,7 +261,7 @@ def test_v1_database_migrates_to_v2_with_backup_and_preserved_rows(tmp_path):
     raw.commit()  # data may still live only in the WAL while this stays open
 
     migrated = OperationalStore(path)
-    assert migrated.schema_version() == 2
+    assert migrated.schema_version() == 3
     assert "opportunities" in migrated.table_names()
     old = migrated.get_notification("tg-old")
     assert old["status"] == "DELIVERED" and old["message_text"] is None

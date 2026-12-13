@@ -53,7 +53,25 @@ from data.operational_store import (
     StoreError,
     signal_id_for,
 )
+from data.market_status import MarketStatusPoller
 from notifications.dispatcher import DispatchSettings, NotificationDispatcher
+from notifications.lifecycle import (
+    STOP_FEED,
+    STOP_SHUTDOWN,
+    STOP_STARTUP_FAILED,
+    STOP_UNEXPECTED,
+    MarketStateWatcher,
+    MarketView,
+    StartedView,
+    StoppedView,
+    format_engine_started,
+    format_engine_stopped,
+    format_market_event,
+    market_key,
+    queue_notice,
+    started_key,
+    stopped_key,
+)
 from notifications.message_formatter import (
     PlaceholderError,
     build_alert_view,
@@ -97,8 +115,13 @@ def setup_logging(log_level: str, log_dir: str) -> None:
     root.addHandler(file_handler)
 
 
+LAST_STOP_SIGNAL: str | None = None
+
+
 def _shutdown_requested(signum: int, frame: Any) -> None:
-    logger.info("Shutdown signal received (%s).", signal.Signals(signum).name)
+    global LAST_STOP_SIGNAL
+    LAST_STOP_SIGNAL = signal.Signals(signum).name
+    logger.info("Shutdown signal received (%s).", LAST_STOP_SIGNAL)
     raise SystemExit(0)
 
 
@@ -201,6 +224,96 @@ def _instrument_inputs(collector, builder, gap_window_minutes, exchange_now):
             gap_window_minutes, exchange_now
         ),
     )
+
+
+def _lifecycle_counts(
+    store: OperationalStore, config: AppConfig, now: dt.datetime
+) -> tuple[int, int]:
+    """(signals issued today, ACTIVE opportunities) for lifecycle messages."""
+    return store.trades_today(now.date()), len(store.active_opportunities())
+
+
+def _queue_started_notice(
+    store, config, now, market_status, feed_state, trades_today, active, unclean
+) -> None:
+    try:
+        text = format_engine_started(
+            StartedView(
+                at=now,
+                segment=config.risk.required_segment,
+                market_status=market_status,
+                feed_state=feed_state,
+                trades_today=trades_today,
+                max_daily_trades=config.trading.max_daily_trades,
+                resumed_opportunities=active,
+                warmup_minutes=config.data_quality.warmup_minutes,
+                previous_run_unclean=unclean,
+            )
+        )
+        queue_notice(store, started_key(now), text, now)
+    except Exception:
+        logger.exception("Could not queue the engine-started notice")
+
+
+def _queue_market_notice(store, config, transition, trades_today, active) -> None:
+    try:
+        text = format_market_event(
+            MarketView(
+                transition=transition,
+                segment=config.risk.required_segment,
+                trades_today=trades_today,
+                max_daily_trades=config.trading.max_daily_trades,
+                active_opportunities=active,
+                opportunity_close_time=config.opportunity.close_time,
+            )
+        )
+        if queue_notice(store, market_key(transition.event, transition.at), text, transition.at):
+            logger.warning(
+                "MARKET %s (%s -> %s)", transition.event,
+                transition.previous_status, transition.status,
+            )
+    except Exception:
+        logger.exception("Could not queue the market notice")
+
+
+def _announce_stop_and_flush(
+    store: OperationalStore,
+    dispatcher: NotificationDispatcher,
+    config: AppConfig,
+    now: dt.datetime,
+    stop_reason: tuple[str, str],
+) -> None:
+    """Record a clean stop, queue the 'engine stopped' notice and send it now.
+
+    Runs after the worker threads have stopped, so nothing else is sending.
+    Never raises: shutdown must always complete.
+    """
+    kind, detail = stop_reason
+    try:
+        store.record_data_quality_event(
+            now, "ENGINE_STOPPED", "INFO" if kind == STOP_SHUTDOWN else "WARNING",
+            f"engine stopped ({kind})",
+        )
+        if config.notify.lifecycle_notices:
+            trades_today, active = _lifecycle_counts(store, config, now)
+            text = format_engine_stopped(
+                StoppedView(
+                    at=now,
+                    kind=kind,
+                    detail=detail if kind != STOP_SHUTDOWN else "",
+                    trades_today=trades_today,
+                    max_daily_trades=config.trading.max_daily_trades,
+                    active_opportunities=active,
+                )
+            )
+            queue_notice(store, stopped_key(kind, now), text, now)
+        results = dispatcher.flush()
+        logger.info(
+            "Final notification flush: %s",
+            [(r.key, r.action) for r in results] or "nothing pending",
+        )
+    except Exception:
+        logger.exception("Could not announce the engine stop")
 
 
 HEARTBEAT_FILENAME = "heartbeat"
@@ -337,8 +450,8 @@ def run(config: AppConfig) -> int:
     """
     logger.info(
         "Starting %s (alert-only mode: collector, analysis pipeline, risk "
-        "decision and operational store; Telegram delivery arrives in "
-        "Phase 11; no orders are ever placed).",
+        "decision, operational store and Telegram alerts; no orders are "
+        "ever placed).",
         APP_NAME,
     )
     for key, value in config.startup_summary().items():
@@ -349,7 +462,9 @@ def run(config: AppConfig) -> int:
     signal.signal(signal.SIGTERM, _shutdown_requested)
     collector_thread: threading.Thread | None = None
     dispatcher_thread: threading.Thread | None = None
+    poller_thread: threading.Thread | None = None
     exit_code = 0
+    stop_reason: tuple[str, str] | None = None
 
     collector: MarketDataCollector | None = None
     try:
@@ -361,6 +476,34 @@ def run(config: AppConfig) -> int:
         )
         print(f"Startup aborted: {exc}", file=sys.stderr)
         return 5
+
+    exchange_zone = ZoneInfo(config.trading.timezone)
+
+    def exchange_clock() -> dt.datetime:
+        return dt.datetime.now(exchange_zone)
+
+    # Created before anything can fail so that even a startup failure (for
+    # example an expired Upstox token) can still be reported on Telegram.
+    dispatcher = NotificationDispatcher(
+        store,
+        TelegramClient(
+            config.telegram.bot_token,
+            config.telegram.chat_id,
+            timeout=config.notify.request_timeout_seconds,
+        ),
+        DispatchSettings(
+            send_enabled=config.notify.send_enabled,
+            max_alert_age_seconds=config.notify.max_alert_age_seconds,
+            max_attempts=config.notify.max_attempts,
+            retry_base_seconds=config.notify.retry_base_seconds,
+            retry_max_seconds=config.notify.retry_max_seconds,
+        ),
+        exchange_clock,
+    )
+    previous_run_unclean = store.latest_lifecycle_event() == "ENGINE_STARTED"
+    store.record_data_quality_event(
+        exchange_clock(), "ENGINE_STARTED", "INFO", "engine process started"
+    )
     try:
         rest = UpstoxClient(config.upstox.access_token)
         universe = instruments.discover_universe(
@@ -371,10 +514,6 @@ def run(config: AppConfig) -> int:
         )
         logger.info("Instrument universe: %s", universe.summary())
         keys = [universe.underlying_index.instrument_key] + universe.monitoring_instrument_keys
-        exchange_zone = ZoneInfo(config.trading.timezone)
-
-        def exchange_clock() -> dt.datetime:
-            return dt.datetime.now(exchange_zone)
 
         monitor = OpportunityMonitor(
             store,
@@ -417,21 +556,23 @@ def run(config: AppConfig) -> int:
         logger.info(
             "Market-data collector started (%d instrument keys).", len(collector_keys)
         )
-        dispatcher = NotificationDispatcher(
-            store,
-            TelegramClient(
-                config.telegram.bot_token,
-                config.telegram.chat_id,
-                timeout=config.notify.request_timeout_seconds,
-            ),
-            DispatchSettings(
-                send_enabled=config.notify.send_enabled,
-                max_alert_age_seconds=config.notify.max_alert_age_seconds,
-                max_attempts=config.notify.max_attempts,
-                retry_base_seconds=config.notify.retry_base_seconds,
-                retry_max_seconds=config.notify.retry_max_seconds,
-            ),
-            exchange_clock,
+        market_poller = MarketStatusPoller(
+            fetch=lambda: rest.get_exchange_status(config.market.status_exchange),
+            apply=collector.note_market_statuses,
+            segment=config.risk.required_segment,
+            interval_seconds=config.market.poll_seconds,
+        )
+        poller_thread = threading.Thread(
+            target=market_poller.run, args=(stop,), name="market-status", daemon=True
+        )
+        poller_thread.start()
+        market_watcher = MarketStateWatcher()
+        started_at = exchange_clock()
+        startup_notice_sent = not config.notify.lifecycle_notices
+        logger.info(
+            "Market status polling started (exchange=%s -> segment=%s, every %gs)",
+            config.market.status_exchange, config.risk.required_segment,
+            config.market.poll_seconds,
         )
         dispatcher_thread = threading.Thread(
             target=dispatcher.run, args=(stop,), name="telegram-dispatcher", daemon=True
@@ -521,6 +662,25 @@ def run(config: AppConfig) -> int:
                 break
             write_heartbeat(heartbeat_file)
             exchange_now = dt.datetime.now(ZoneInfo(config.trading.timezone))
+
+            segment_status = collector.segment_status(config.risk.required_segment)
+            transition = market_watcher.observe(segment_status, exchange_now)
+            if config.notify.lifecycle_notices:
+                trades_now, active_now = _lifecycle_counts(store, config, exchange_now)
+                if transition is not None:
+                    _queue_market_notice(
+                        store, config, transition, trades_now, active_now
+                    )
+                if not startup_notice_sent and (
+                    segment_status is not None
+                    or (exchange_now - started_at).total_seconds() >= 30.0
+                ):
+                    _queue_started_notice(
+                        store, config, exchange_now, segment_status,
+                        collector.connection_state(), trades_now, active_now,
+                        previous_run_unclean,
+                    )
+                    startup_notice_sent = True
             for target in builders.values():
                 target.complete_as_of(exchange_now)
             monitor.sweep(
@@ -774,6 +934,11 @@ def run(config: AppConfig) -> int:
             "Startup failed (Upstox authentication/rate limit): %s. Renew "
             "UPSTOX_ACCESS_TOKEN in .env, then restart the application.", exc,
         )
+        stop_reason = (
+            STOP_STARTUP_FAILED,
+            "Upstox rejected the access token or the request was rate-limited. "
+            "Renew UPSTOX_ACCESS_TOKEN in .env.",
+        )
         return 3
     except (
         UpstoxApiError,
@@ -781,13 +946,32 @@ def run(config: AppConfig) -> int:
         instruments.InstrumentDataError,
     ) as exc:
         logger.error("Startup failed during instrument discovery: %s", exc)
+        stop_reason = (
+            STOP_STARTUP_FAILED,
+            "Instrument discovery failed (see the engine log).",
+        )
         return 4
     finally:
+        active_error = sys.exc_info()[1]
         stop.set()
         if collector_thread is not None:
             collector_thread.join(timeout=15.0)
         if dispatcher_thread is not None:
             dispatcher_thread.join(timeout=15.0)
+        if poller_thread is not None:
+            poller_thread.join(timeout=5.0)
+        if stop_reason is None:
+            if exit_code == EXIT_FEED_STOPPED:
+                stop_reason = (STOP_FEED, "")
+            elif isinstance(active_error, (SystemExit, KeyboardInterrupt)):
+                stop_reason = (STOP_SHUTDOWN, LAST_STOP_SIGNAL or "")
+            elif active_error is not None:
+                stop_reason = (STOP_UNEXPECTED, type(active_error).__name__)
+            else:
+                stop_reason = (STOP_SHUTDOWN, "")
+        _announce_stop_and_flush(
+            store, dispatcher, config, exchange_clock(), stop_reason
+        )
         store.close()
         logger.info("Shutdown complete.")
 

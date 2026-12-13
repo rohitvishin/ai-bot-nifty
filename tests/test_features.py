@@ -383,3 +383,26 @@ def test_snapshot_with_warm_history_exposes_available_features():
     assert snapshot.chain.pcr.available is True
     ce1_row = row(snapshot.chain, "CE1")
     assert ce1_row.oi_change == 10.0 and ce1_row.premium_change == 5.0
+
+
+def test_snapshot_tolerates_contracts_with_no_quote_yet():
+    """Regression: the main loop crashed when the feed had not yet delivered a
+    quote for some contract (collector.quote() returned None)."""
+    quotes = {
+        "CE1": SimpleQuote("CE1", oi=100.0, volume_today=1000, ltp=50.0),
+        "CE2": None,   # never ticked / feed still connecting
+        "PE1": None,
+        "PE2": SimpleQuote("PE2", oi=100.0, volume_today=500, ltp=30.0),
+    }
+    snapshot = build_feature_snapshot(
+        index_candles_1m=[],
+        index_quote=None,
+        option_contracts=contracts(),
+        option_quotes_current=quotes,
+        option_quotes_prior={"CE1": None, "PE2": SimpleQuote("PE2", oi=90.0, ltp=29.0)},
+    )
+    by_key = {row.instrument_key: row for row in snapshot.chain.strikes}
+    assert by_key["CE1"].premium == 50.0
+    assert by_key["CE2"].premium is None and by_key["PE1"].oi is None
+    assert by_key["PE2"].oi_change == 10.0
+    assert snapshot.chain.coverage["with_premium"] == 2

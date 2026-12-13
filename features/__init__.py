@@ -36,14 +36,18 @@ def build_feature_snapshot(
     option_quotes_prior: typing.Mapping[str, typing.Any] | None = None,
 ) -> FeatureSnapshot:
     closes = [float(c.close) for c in index_candles_1m]
+    # A contract with no quote yet (feed still connecting, or it has not
+    # ticked) is simply unavailable; it must never crash the snapshot.
     current_observations = {
         key: observation_from_quote(quote)
         for key, quote in option_quotes_current.items()
+        if quote is not None
     }
     prior_observations = (
         {
             key: observation_from_quote(quote)
             for key, quote in option_quotes_prior.items()
+            if quote is not None
         }
         if option_quotes_prior
         else {}
