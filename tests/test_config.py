@@ -524,3 +524,28 @@ def test_notify_and_opportunity_defaults_overrides_and_validation():
     inverted.update({"TELEGRAM_RETRY_BASE_SECONDS": "60", "TELEGRAM_RETRY_MAX_SECONDS": "10"})
     with pytest.raises(ConfigError, match="TELEGRAM_RETRY_MAX_SECONDS"):
         load_config(env=inverted)
+
+
+def test_feed_pause_window_defaults_off_and_accepts_overnight_window():
+    config = load_config(env=dict(VALID_ENV))
+    assert config.feed.pause_window is None
+    assert config.startup_summary()["feed_pause_window"] == "off"
+    env = dict(VALID_ENV, FEED_PAUSE_START="20:00", FEED_PAUSE_END="08:00")
+    config = load_config(env=env)
+    assert config.feed.pause_window == ("20:00", "08:00")
+    assert config.startup_summary()["feed_pause_window"] == "20:00-08:00"
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"FEED_PAUSE_START": "20:00"}, "must be set together"),
+        ({"FEED_PAUSE_END": "08:00"}, "must be set together"),
+        ({"FEED_PAUSE_START": "8pm", "FEED_PAUSE_END": "08:00"}, "FEED_PAUSE_START"),
+        ({"FEED_PAUSE_START": "08:00", "FEED_PAUSE_END": "08:00"}, "must differ"),
+        ({"FEED_PAUSE_START": "20:00", "FEED_PAUSE_END": "10:00"}, "overlap trading hours"),
+    ],
+)
+def test_feed_pause_window_validation(overrides, message):
+    with pytest.raises(ConfigError, match=message):
+        load_config(env=dict(VALID_ENV, **overrides))

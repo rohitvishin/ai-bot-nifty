@@ -547,6 +547,7 @@ def run(config: AppConfig) -> int:
             reconnect_base_seconds=config.feed.reconnect_base_seconds,
             reconnect_max_attempts=config.feed.reconnect_max_attempts,
             timezone_name=config.trading.timezone,
+            pause_window=config.feed.pause_window,
         )
         collector_thread = threading.Thread(
             target=collector.run, args=(stop,), name="feed-collector", daemon=True

@@ -383,3 +383,122 @@ def test_observers_can_call_back_into_the_collector_without_deadlock():
     worker.join(timeout=10)
     assert not worker.is_alive(), "collector deadlocked inside an observer callback"
     assert observed and observed[0][0] == 10.0 and observed[0][1] == "NORMAL_OPEN"
+
+
+# --- Daily feed pause window ---
+
+PAUSE = ("20:00", "08:00")
+
+
+def at(hour, minute=0, second=0):
+    return dt.datetime(2026, 12, 14, hour, minute, second, tzinfo=ZONE)
+
+
+class ClockSleep(FakeSleep):
+    """Sleep that advances the fake clock and records the collector state."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self.clock = clock
+        self.collector = None
+        self.states: list[str] = []
+
+    async def __call__(self, seconds: float) -> None:
+        await super().__call__(seconds)
+        if self.collector is not None:
+            self.states.append(self.collector.health_snapshot()["connection_state"])
+        self.clock.current += dt.timedelta(seconds=seconds)
+
+
+def test_pause_window_blocks_connections_until_it_ends():
+    clock = FakeClock()
+    clock.current = at(7, 59, 50)
+    sleeps = ClockSleep(clock)
+    sent: list[dict] = []
+    socket = FakeSocket([[feed_frame("NSE_INDEX|Nifty 50", 1.0, 1)]], sent)
+    auth_times: list[dt.datetime] = []
+    collector = build_collector(socket, clock, sleeps=sleeps, pause_window=PAUSE)
+    sleeps.collector = collector
+    collector._authorize = lambda: (auth_times.append(clock.current) or "wss://feed")
+    run_until(threading.Event(), collector)
+    assert auth_times, "feed must connect once the window ends"
+    assert min(auth_times) >= at(8, 0, 0)
+    assert sleeps.states[:5] == ["PAUSED"] * 5
+    # Waiting out the pause is not a failure.
+    assert collector.health_snapshot()["stats"]["auth_failures"] == 0
+
+
+def test_pause_window_start_closes_a_live_connection_and_resumes_later():
+    clock = FakeClock()
+    clock.current = at(19, 59, 59)
+    sleeps = ClockSleep(clock)
+    sent: list[dict] = []
+
+    class PausingSocket(FakeSocket):
+        async def recv(self) -> bytes:
+            frame = await super().recv()
+            clock.current = at(20, 0, 1)  # the window opens mid-stream
+            return frame
+
+    socket1 = PausingSocket(
+        [[feed_frame("NSE_INDEX|Nifty 50", 1.0, 1), feed_frame("NSE_FO:CE1", 2.0, 2)]],
+        sent,
+    )
+    socket2 = FakeSocket([[feed_frame("NSE_INDEX|Nifty 50", 1.5, 11)]], sent)
+    sockets = [socket1, socket2]
+
+    class FastForward(ClockSleep):
+        async def __call__(self, seconds: float) -> None:
+            await super().__call__(seconds)
+            if self.clock.current.hour == 20:
+                self.clock.current = at(8, 0, 0) + dt.timedelta(days=1)
+
+    sleeps = FastForward(clock)
+    collector = build_collector(socket1, clock, sleeps=sleeps, pause_window=PAUSE)
+    sleeps.collector = collector
+    collector._socket_factory = lambda url: sockets.pop(0) if len(sockets) > 1 else socket2
+    run_until(threading.Event(), collector)
+    assert socket1.closed
+    assert "PAUSED" in sleeps.states
+    assert collector.health_snapshot()["stats"]["connect_count"] >= 2
+    assert collector.quote("NSE_INDEX|Nifty 50").ltp == 1.5
+
+
+def test_stop_request_during_pause_exits_without_connecting():
+    clock = FakeClock()
+    clock.current = at(23, 0, 0)
+    stop = threading.Event()
+
+    class StopOnSleep(FakeSleep):
+        async def __call__(self, seconds: float) -> None:
+            await super().__call__(seconds)
+            stop.set()
+
+    auth_calls: list[str] = []
+    collector = build_collector(
+        FakeSocket([[]], []), clock, sleeps=StopOnSleep(), pause_window=PAUSE
+    )
+    collector._authorize = lambda: (auth_calls.append("auth") or "wss://feed")
+    run_until(stop, collector)
+    assert auth_calls == []
+    assert collector.health_snapshot()["connection_state"] == "STOPPED"
+
+
+def test_pause_does_not_consume_reconnect_attempts():
+    clock = FakeClock()
+    clock.current = at(23, 0, 0)
+
+    class FastForward(ClockSleep):
+        async def __call__(self, seconds: float) -> None:
+            await super().__call__(seconds)
+            self.clock.current = at(9, 0, 0) + dt.timedelta(days=1)
+
+    sleeps = FastForward(clock)
+    collector = build_collector(
+        FakeSocket([[]], []), clock, sleeps=sleeps, pause_window=PAUSE,
+        reconnect_max_attempts=1,
+    )
+    run_until(threading.Event(), collector)
+    health = collector.health_snapshot()
+    assert health["stats"]["reconnect_attempts"] <= 1
+    assert health["reconnect_exhausted"] is True

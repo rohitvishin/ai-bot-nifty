@@ -34,9 +34,12 @@ from broker.websocket_client import (
     build_subscription_message,
     chunk_keys,
 )
+from data.feed_window import in_window
 from data.normalizer import FrameDecodeError, Quote, decode_feed_frame
 
 logger = logging.getLogger("nifty-signal-engine.collector")
+# While paused the loop wakes this often to check the clock and stop request.
+PAUSE_POLL_SECONDS = 2.0
 
 
 class CollectorState(enum.Enum):
@@ -44,6 +47,7 @@ class CollectorState(enum.Enum):
     CONNECTING = "CONNECTING"
     CONNECTED = "CONNECTED"
     RECONNECTING = "RECONNECTING"
+    PAUSED = "PAUSED"
     STOPPED = "STOPPED"
 
 
@@ -64,6 +68,7 @@ class MarketDataCollector:
         guid_factory: typing.Callable[[], str] | None = None,
         clock: typing.Callable[[], dt.datetime] | None = None,
         async_sleep: typing.Callable[[float], typing.Awaitable[None]] | None = None,
+        pause_window: tuple[str, str] | None = None,
     ):
         if not instrument_keys:
             raise ValueError("collector requires at least one instrument key")
@@ -79,6 +84,9 @@ class MarketDataCollector:
         self._guid_factory = guid_factory or (lambda: uuid.uuid4().hex)
         self._clock = clock or (lambda: dt.datetime.now(ZoneInfo("Asia/Kolkata")))
         self._sleep = async_sleep or asyncio.sleep
+        # Daily (start, end) "HH:MM" window, exchange time, during which the
+        # feed is deliberately not connected. None disables pausing.
+        self._pause_window = pause_window
 
         self._state = CollectorState.DISCONNECTED
         self._connected_since: dt.datetime | None = None
@@ -119,6 +127,7 @@ class MarketDataCollector:
         reconnect_base_seconds: float,
         reconnect_max_attempts: int,
         timezone_name: str = "Asia/Kolkata",
+        pause_window: tuple[str, str] | None = None,
     ) -> "MarketDataCollector":
         zone = ZoneInfo(timezone_name)
         return cls(
@@ -246,9 +255,33 @@ class MarketDataCollector:
     def run(self, stop_event: threading.Event) -> None:
         asyncio.run(self.run_async(stop_event))
 
+    def _paused_now(self) -> bool:
+        if self._pause_window is None:
+            return False
+        start, end = self._pause_window
+        return in_window(self._clock().strftime("%H:%M"), start, end)
+
+    async def _wait_for_pause_end(
+        self, stop_event: asyncio.Event | threading.Event
+    ) -> None:
+        self._set_state(CollectorState.PAUSED)
+        start, end = self._pause_window or ("?", "?")
+        logger.info(
+            "Feed paused until %s (daily pause window %s-%s); no connection "
+            "attempts are made meanwhile.", end, start, end,
+        )
+        while self._paused_now() and not _stop_requested(stop_event):
+            await self._sleep(PAUSE_POLL_SECONDS)
+        if not _stop_requested(stop_event):
+            logger.info("Feed pause window ended; reconnecting.")
+
     async def run_async(self, stop_event: asyncio.Event | threading.Event) -> None:
         attempt = 0
         while not _stop_requested(stop_event):
+            if self._paused_now():
+                attempt = 0
+                await self._wait_for_pause_end(stop_event)
+                continue
             socket: typing.Any = None
             progress: set[str] = set()
             try:
@@ -289,6 +322,10 @@ class MarketDataCollector:
 
             if _stop_requested(stop_event):
                 break
+            if self._paused_now():
+                # Deliberate pause, not a failure: no backoff, no attempt count.
+                attempt = 0
+                continue
 
             attempt = 0 if made_progress else attempt + 1
             with self._lock:
@@ -313,6 +350,8 @@ class MarketDataCollector:
         self, socket: typing.Any, stop_event: typing.Any, progress: set[str]
     ) -> None:
         while not _stop_requested(stop_event):
+            if self._paused_now():
+                return
             try:
                 raw = await asyncio.wait_for(
                     socket.recv(), timeout=self._recv_timeout
