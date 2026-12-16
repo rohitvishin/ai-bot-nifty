@@ -80,17 +80,28 @@ class SqliteSignalState:
         return self._store.active_entry_reference(instrument_key)
 
     def record_signal(self, decision: typing.Any, opportunity: typing.Any = None) -> bool:
-        """Persist an actionable decision; False if duplicate or over limit.
+        """Persist an actionable decision; False if duplicate, over limit or
+        another opportunity is still active.
 
         With an OpportunityDraft the ACTIVE opportunity and its PENDING
         Telegram alert are stored in the same transaction.
         """
+        outcome, _ = self.record_signal_outcome(decision, opportunity)
+        return outcome is not None and outcome.value == "RECORDED"
+
+    def record_signal_outcome(
+        self, decision: typing.Any, opportunity: typing.Any = None
+    ) -> tuple[typing.Any, str | None]:
+        """Like `record_signal` but returns the store's (outcome, signal id).
+
+        For ACTIVE_OPPORTUNITY_EXISTS the id is the still-active opportunity.
+        Returns (None, None) for a decision that is not actionable.
+        """
         if not getattr(decision, "actionable", False) or decision.plan is None:
-            return False
-        outcome, _ = self._store.record_signal(
+            return None, None
+        return self._store.record_signal(
             decision, self._max_daily_trades, opportunity
         )
-        return outcome.value == "RECORDED"
 
     def close_signal(
         self,

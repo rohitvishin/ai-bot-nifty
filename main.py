@@ -50,6 +50,7 @@ from options.option_evaluator import build_quote_views, option_settings_from_con
 from data.operational_store import (
     OperationalStore,
     OpportunityDraft,
+    RecordOutcome,
     StoreError,
     signal_id_for,
 )
@@ -330,6 +331,30 @@ def write_heartbeat(path: str) -> None:
         logger.debug("Could not write heartbeat file %s", path)
 
 
+def _log_skipped_active(
+    signal_id: str,
+    decision: Any,
+    active_id: str | None,
+    skip_logged: set[tuple[str, str]] | None,
+) -> None:
+    """Log a signal skipped by the one-active-opportunity rule, once per pair.
+
+    The decision stays actionable on every cycle while the lock holds, so the
+    (skipped signal, active opportunity) pair is remembered to keep the log to
+    a single line instead of one every few seconds.
+    """
+    pair = (signal_id, str(active_id))
+    if skip_logged is not None:
+        if pair in skip_logged:
+            return
+        skip_logged.add(pair)
+    logger.info(
+        "SIGNAL_SKIPPED_ACTIVE_OPPORTUNITY: skipped %s (%s %s) because "
+        "opportunity %s is still ACTIVE; one opportunity at a time",
+        signal_id, decision.state, decision.contract_symbol, active_id,
+    )
+
+
 def report_opportunity(
     decision: Any,
     store: OperationalStore,
@@ -341,6 +366,7 @@ def report_opportunity(
     selections_by_type: dict,
     spot: float | None,
     blocked_alert_keys: set[str],
+    skip_logged: set[tuple[str, str]] | None = None,
 ) -> bool:
     """Build the alert, persist signal + ACTIVE opportunity + PENDING alert.
 
@@ -351,6 +377,13 @@ def report_opportunity(
     if key in blocked_alert_keys:
         return False
     signal_id = signal_id_for(key)
+    # One active opportunity at a time, across CE/PE and every strike. This
+    # early read avoids building an alert that cannot be recorded; the
+    # authoritative check repeats inside the recording transaction below.
+    active_id = store.active_opportunity_id()
+    if active_id is not None:
+        _log_skipped_active(signal_id, decision, active_id, skip_logged)
+        return False
     candidate = next(
         (c for c in candidates if c.candidate_id == decision.setup_candidate_id), None
     )
@@ -394,7 +427,12 @@ def report_opportunity(
         },
         alert_text=text,
     )
-    recorded = signal_state.record_signal(decision, draft)
+    outcome, outcome_id = signal_state.record_signal_outcome(decision, draft)
+    if outcome is RecordOutcome.ACTIVE_OPPORTUNITY_EXISTS:
+        # Lost a race with another writer between the early read and the insert.
+        _log_skipped_active(signal_id, decision, outcome_id, skip_logged)
+        return False
+    recorded = outcome is RecordOutcome.RECORDED
     if recorded:
         monitor.refresh()
         plan = decision.plan
@@ -580,6 +618,7 @@ def run(config: AppConfig) -> int:
         )
         dispatcher_thread.start()
         blocked_alert_keys: set[str] = set()
+        skip_logged: set[tuple[str, str]] = set()
         logger.info(
             "Notification dispatcher started (send_enabled=%s); pending messages "
             "from earlier runs resume automatically.", config.notify.send_enabled,
@@ -898,6 +937,7 @@ def run(config: AppConfig) -> int:
                     selections_by_type=selections_by_type,
                     spot=last_close,
                     blocked_alert_keys=blocked_alert_keys,
+                    skip_logged=skip_logged,
                 )
             logger.info(
                 "Pipeline health: gate=%s index_state=%s candles_1m=%d "

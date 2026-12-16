@@ -216,7 +216,8 @@ def test_status_report_counts_each_terminal_state(bundle, store):
     base = bundle.decision
     ids = []
     for index, status in enumerate(
-        ("TARGET_HIT", "STOP_LOSS_HIT", "CLOSED_BY_TIME", None, "MANUAL_REVIEW")
+        # The still-active one comes last: only one opportunity may be open at a time.
+        ("TARGET_HIT", "STOP_LOSS_HIT", "CLOSED_BY_TIME", "MANUAL_REVIEW", None)
     ):
         decision = dataclasses.replace(base, idempotency_key=f"2026-12-14:c{index}:K{index}")
         outcome, signal_id = store.record_signal(decision, 10, draft_for(bundle))
@@ -227,7 +228,7 @@ def test_status_report_counts_each_terminal_state(bundle, store):
     assert store.opportunity_counts() == {
         "total": 5, "active": 1, "target_hit": 1, "stop_loss_hit": 1,
         "closed_by_time": 1, "manual_review": 1}
-    assert [r["opportunity_id"] for r in store.active_opportunities()] == [ids[3]]
+    assert [r["opportunity_id"] for r in store.active_opportunities()] == [ids[4]]
     assert len(store.list_opportunities(status="TARGET_HIT")) == 1
     assert len(store.list_opportunities(limit=3)) == 3
 

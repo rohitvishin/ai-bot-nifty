@@ -13,6 +13,11 @@ option premium (LTP) and produce exactly one TARGET_HIT / STOP_LOSS_HIT
 notification, or are closed by time at the end-of-day cutoff. Monitoring and
 delivery resume after a restart. Trigger price source: the contract's LTP
 from the shared Upstox feed; stale or pre-alert prices never trigger.
+Only one opportunity can be ACTIVE at a time, across CE/PE and every strike:
+a new signal is skipped (log `SIGNAL_SKIPPED_ACTIVE_OPPORTUNITY`, with the active
+signal id) until the active one reaches a terminal status (TARGET_HIT,
+STOP_LOSS_HIT, CLOSED_BY_TIME or MANUAL_REVIEW). The check reads SQLite and runs
+inside the recording transaction, so it survives restarts and cannot be raced.
 Earlier phases: Upstox REST authentication and NIFTY
 instrument mapping, the protobuf v3 market-data feed collector with reconnect
 and staleness handling, in-memory 1m candles with derived 5m/15m series and

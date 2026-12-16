@@ -274,6 +274,8 @@ class RecordOutcome(enum.Enum):
     RECORDED = "RECORDED"
     DUPLICATE = "DUPLICATE"
     LIMIT_REACHED = "LIMIT_REACHED"
+    # Another opportunity is still ACTIVE; only one may be open at a time.
+    ACTIVE_OPPORTUNITY_EXISTS = "ACTIVE_OPPORTUNITY_EXISTS"
 
 
 def signal_id_for(idempotency_key: str) -> str:
@@ -447,6 +449,19 @@ class OperationalStore:
             ).fetchone()
         return row is not None
 
+    def active_opportunity_id(self) -> str | None:
+        """Id of the oldest ACTIVE opportunity, or None when none is open.
+
+        Backs the one-active-opportunity rule. It reads SQLite every time, so
+        the answer survives restarts and is shared by every connection.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT opportunity_id FROM opportunities WHERE status = 'ACTIVE' "
+                "ORDER BY signal_timestamp, opportunity_id LIMIT 1"
+            ).fetchone()
+        return str(row[0]) if row else None
+
     def active_entry_reference(self, instrument_key: str) -> float | None:
         with self._lock:
             row = self._conn.execute(
@@ -468,6 +483,13 @@ class OperationalStore:
         ACTIVE opportunity (original entry/target/stop-loss) and the PENDING
         Telegram alert row, so a reported opportunity can never exist
         without its record and a record can never exist without its alert.
+
+        One opportunity at a time: when an `opportunity` draft is given and
+        another opportunity is still ACTIVE, nothing is written and the result
+        is (ACTIVE_OPPORTUNITY_EXISTS, <id of the active opportunity>). The
+        check runs inside the same BEGIN IMMEDIATE transaction as the insert,
+        so two simultaneous signals cannot both be accepted. The lock is
+        released when the opportunity reaches any terminal status.
         """
         plan = getattr(decision, "plan", None)
         key = getattr(decision, "idempotency_key", None)
@@ -509,6 +531,14 @@ class OperationalStore:
                 ).fetchone()
                 if (int(row[0]) if row else 0) >= max_daily_trades:
                     return RecordOutcome.LIMIT_REACHED, None
+                if opportunity is not None:
+                    active = conn.execute(
+                        "SELECT opportunity_id FROM opportunities "
+                        "WHERE status = 'ACTIVE' "
+                        "ORDER BY signal_timestamp, opportunity_id LIMIT 1"
+                    ).fetchone()
+                    if active is not None:
+                        return RecordOutcome.ACTIVE_OPPORTUNITY_EXISTS, str(active[0])
                 conn.execute(
                     "INSERT INTO signals (id, idempotency_key, created_at, "
                     "trading_date, direction, setup_type, instrument_key, "
