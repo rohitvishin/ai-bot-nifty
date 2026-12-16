@@ -242,6 +242,7 @@ scoring -> contract selection -> risk gates -> signal -> Telegram.
 | FEED_CHUNK_SIZE | no | 500 | Max keys per subscribe message |
 | FEED_RECONNECT_BASE_SECONDS | no | 1.0 | Reconnect backoff base |
 | FEED_RECONNECT_MAX_ATTEMPTS | no | 10 | Bounded consecutive reconnect attempts |
+| FEED_PAUSE_START / FEED_PAUSE_END | no | (off) | Daily HH:MM window (exchange time, may span midnight, e.g. 20:00 / 08:00) with no feed connection; set both; must not overlap market hours |
 | CANDLE_WARMUP_MINUTES | no | 60 | Completed 1m candles required as warm-up |
 | CANDLE_GAP_WINDOW_MINUTES | no | 15 | Missing-minute look-back for GAP_DETECTED |
 | REGIME_MIN_CANDLES | no | 30 | Completed 1m closes required for regime labelling |

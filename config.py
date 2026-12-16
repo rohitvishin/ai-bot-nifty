@@ -14,6 +14,8 @@ import typing
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from data.feed_window import overlaps_session
+
 try:  # python-dotenv is a declared dependency; the guard keeps import-time crashes away.
     from dotenv import load_dotenv
 except ImportError:  # pragma: no cover - only hit in broken environments
@@ -180,6 +182,15 @@ class FeedConfig:
     chunk_size: int
     reconnect_base_seconds: float
     reconnect_max_attempts: int
+    # Daily window (exchange time, "HH:MM") in which the feed is not connected.
+    pause_start: str | None = None
+    pause_end: str | None = None
+
+    @property
+    def pause_window(self) -> tuple[str, str] | None:
+        if self.pause_start and self.pause_end:
+            return (self.pause_start, self.pause_end)
+        return None
 
 
 @dataclass(frozen=True)
@@ -222,6 +233,10 @@ class AppConfig:
             "index_name": self.monitoring.index_name,
             "strike_span": self.monitoring.strike_span,
             "feed_mode": self.feed.mode,
+            "feed_pause_window": (
+                f"{self.feed.pause_start}-{self.feed.pause_end}"
+                if self.feed.pause_window else "off"
+            ),
             "warmup_minutes": self.data_quality.warmup_minutes,
             "gap_window_minutes": self.data_quality.gap_window_minutes,
             "regime_min_candles": self.regime.min_candles,
@@ -413,6 +428,22 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
 
     feed_mode = _env_str(env, "FEED_MODE", "full")
     _validate_feed_mode(feed_mode)
+    pause_start = _env_str(env, "FEED_PAUSE_START", "")
+    pause_end = _env_str(env, "FEED_PAUSE_END", "")
+    if pause_start or pause_end:
+        if not (pause_start and pause_end):
+            raise ConfigError(
+                "FEED_PAUSE_START and FEED_PAUSE_END must be set together."
+            )
+        _validate_time("FEED_PAUSE_START", pause_start)
+        _validate_time("FEED_PAUSE_END", pause_end)
+        if pause_start == pause_end:
+            raise ConfigError("FEED_PAUSE_START and FEED_PAUSE_END must differ.")
+        if overlaps_session(pause_start, pause_end, market_open, market_close):
+            raise ConfigError(
+                "The feed pause window must not overlap trading hours "
+                f"({market_open}-{market_close}); got {pause_start}-{pause_end}."
+            )
 
     expiry_cutoff = _env_str(env, "OPTION_EXPIRY_DAY_CUTOFF", "14:30")
     _validate_time("OPTION_EXPIRY_DAY_CUTOFF", expiry_cutoff)
@@ -522,6 +553,8 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
                 minimum=1,
                 maximum=100,
             ),
+            pause_start=pause_start or None,
+            pause_end=pause_end or None,
         ),
         data_quality=DataQualityConfig(
             warmup_minutes=_env_int(
