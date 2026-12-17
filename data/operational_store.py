@@ -31,6 +31,7 @@ import datetime as dt
 import enum
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -38,7 +39,7 @@ import sqlite3
 import threading
 import typing
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 ALLOWED_TABLES = frozenset(
     {
@@ -48,6 +49,7 @@ ALLOWED_TABLES = frozenset(
         "daily_state",
         "data_quality_events",
         "opportunities",  # Phase 11: Telegram-reported opportunity tracking
+        "opportunity_metrics",  # entry-quality instrumentation (analysis only)
         "sqlite_sequence",  # SQLite's own AUTOINCREMENT bookkeeping
     }
 )
@@ -261,7 +263,97 @@ _SCHEMA_V3 = (
     "DROP TABLE notification_events_v2",
 )
 
-_MIGRATIONS: dict[int, tuple[str, ...]] = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3}
+_SCHEMA_V4 = (
+    # Entry-quality instrumentation: one row per opportunity, analysis only.
+    # A separate table because outcome metrics are written when the
+    # opportunity becomes terminal, and the opportunities_terminal_is_final
+    # trigger (rightly) refuses any later update to that row. Opportunities
+    # recorded before this version simply have no row: their metrics are NULL.
+    """
+    CREATE TABLE opportunity_metrics (
+        opportunity_id TEXT PRIMARY KEY
+            REFERENCES opportunities (opportunity_id) ON DELETE CASCADE,
+        metrics_version INTEGER,
+        created_at TEXT NOT NULL,
+        leg_start_time TEXT,
+        leg_start_price REAL,
+        leg_direction TEXT,
+        spot_at_signal REAL,
+        leg_move_points REAL,
+        leg_move_atr REAL,
+        ema20_distance_points REAL,
+        ema20_distance_atr REAL,
+        breakout_reference REAL,
+        retest_price REAL,
+        breakout_to_signal_seconds REAL,
+        breakout_extension_points REAL,
+        underlying_risk_points REAL,
+        atr_at_signal REAL,
+        ema20_at_signal REAL,
+        previous_opportunity_id TEXT,
+        previous_opportunity_status TEXT,
+        seconds_since_previous_outcome REAL,
+        same_direction_as_previous INTEGER,
+        same_market_leg INTEGER,
+        outcome_recorded_at TEXT,
+        outcome_duration_seconds REAL,
+        completed_candles_before_outcome INTEGER,
+        underlying_price_at_outcome REAL,
+        breakout_level_reclaimed INTEGER,
+        five_minute_market_regime TEXT
+    )
+    """,
+)
+_MIGRATIONS: dict[int, tuple[str, ...]] = {
+    1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4,
+}
+# Columns callers may supply. Re-entry context and bookkeeping columns are
+# computed by the store itself and cannot be passed in.
+ENTRY_METRIC_COLUMNS = frozenset({
+    "metrics_version",
+    "leg_start_time", "leg_start_price", "leg_direction", "spot_at_signal",
+    "leg_move_points", "leg_move_atr", "ema20_distance_points", "ema20_distance_atr",
+    "breakout_reference", "retest_price", "breakout_to_signal_seconds",
+    "breakout_extension_points", "underlying_risk_points", "atr_at_signal",
+    "ema20_at_signal",
+})
+OUTCOME_METRIC_COLUMNS = frozenset({
+    "outcome_duration_seconds", "completed_candles_before_outcome",
+    "underlying_price_at_outcome", "breakout_level_reclaimed",
+    "five_minute_market_regime",
+})
+_METRIC_TEXT_COLUMNS = frozenset({
+    "leg_start_time", "leg_direction", "five_minute_market_regime",
+})
+
+
+def validate_metrics(
+    values: typing.Mapping[str, typing.Any] | None, allowed: frozenset[str]
+) -> dict[str, typing.Any]:
+    """Check a metrics mapping: known columns, finite scalars, short text.
+
+    None is kept as NULL (a value that could not be measured is never
+    estimated). Booleans are stored as 0/1.
+    """
+    clean: dict[str, typing.Any] = {}
+    for key, value in (values or {}).items():
+        if key not in allowed:
+            raise StoreError(f"unknown metrics column {key!r}")
+        if value is None:
+            clean[key] = None
+        elif key in _METRIC_TEXT_COLUMNS:
+            if not isinstance(value, str):
+                raise StoreError(f"metric {key!r} must be text")
+            clean[key] = clean_text(value, 60)
+        elif isinstance(value, bool):
+            clean[key] = int(value)
+        elif isinstance(value, (int, float)):
+            if not math.isfinite(float(value)):
+                raise StoreError(f"metric {key!r} must be a finite number")
+            clean[key] = value
+        else:
+            raise StoreError(f"metric {key!r} must be a number, boolean, text or None")
+    return clean
 
 LIFECYCLE_EVENT_TYPES = ("ENGINE_STARTED", "ENGINE_STOPPED")
 
@@ -315,6 +407,9 @@ class OpportunityDraft:
     market_regime: str
     score_breakdown: typing.Mapping[str, typing.Any]
     alert_text: str
+    # Analysis-only entry-quality values (see ENTRY_METRIC_COLUMNS); None or
+    # missing keys are stored as NULL. They never affect the signal itself.
+    entry_metrics: typing.Mapping[str, typing.Any] | None = None
 
 
 def _validate_details(details: typing.Mapping[str, typing.Any] | None) -> str:
@@ -519,6 +614,9 @@ class OperationalStore:
             if not clean_text(opportunity.market_regime):
                 raise StoreError("opportunity requires a market regime")
             alert_text = clean_message(opportunity.alert_text)
+            entry_metrics = validate_metrics(
+                opportunity.entry_metrics, ENTRY_METRIC_COLUMNS
+            )
         try:
             with self._tx() as conn:
                 if conn.execute(
@@ -600,6 +698,10 @@ class OperationalStore:
                         "idempotency_key, status, attempt_count, message_text, "
                         "created_at) VALUES (?, 'telegram', ?, 'PENDING', 0, ?, ?)",
                         (signal_id, f"alert:{signal_id}", alert_text, created_at),
+                    )
+                    self._insert_entry_metrics(
+                        conn, signal_id, trading_date, created_at,
+                        f"BUY_{plan.option_type}", entry_metrics,
                     )
         except sqlite3.IntegrityError as exc:
             # Only a lost race on the unique signal key is a duplicate. Any
@@ -860,6 +962,91 @@ class OperationalStore:
             "manual_review": by_status.get(OPPORTUNITY_MANUAL_REVIEW, 0),
         }
 
+    def get_opportunity_metrics(
+        self, opportunity_id: str
+    ) -> dict[str, typing.Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM opportunity_metrics WHERE opportunity_id = ?",
+                (opportunity_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def _insert_entry_metrics(
+        conn: sqlite3.Connection,
+        opportunity_id: str,
+        trading_date: str,
+        created_at: str,
+        buy_direction: str,
+        entry: typing.Mapping[str, typing.Any],
+    ) -> None:
+        """Entry metrics plus re-entry context, inside the recording transaction.
+
+        The previous opportunity is the most recent earlier one on the same
+        trading date. All re-entry fields are NULL when there is none.
+        """
+        previous = conn.execute(
+            "SELECT o.opportunity_id, o.status, o.outcome_at, o.direction, "
+            "m.leg_start_time, m.leg_direction FROM opportunities o "
+            "LEFT JOIN opportunity_metrics m ON m.opportunity_id = o.opportunity_id "
+            "WHERE o.trading_date = ? AND o.opportunity_id != ? "
+            "AND o.signal_timestamp <= ? "
+            "ORDER BY o.signal_timestamp DESC, o.opportunity_id DESC LIMIT 1",
+            (trading_date, opportunity_id, created_at),
+        ).fetchone()
+        reentry: dict[str, typing.Any] = {
+            "previous_opportunity_id": None,
+            "previous_opportunity_status": None,
+            "seconds_since_previous_outcome": None,
+            "same_direction_as_previous": None,
+            "same_market_leg": None,
+        }
+        if previous is not None:
+            reentry["previous_opportunity_id"] = previous["opportunity_id"]
+            reentry["previous_opportunity_status"] = previous["status"]
+            if previous["outcome_at"]:
+                reentry["seconds_since_previous_outcome"] = round(
+                    (
+                        dt.datetime.fromisoformat(created_at)
+                        - dt.datetime.fromisoformat(previous["outcome_at"])
+                    ).total_seconds(),
+                    3,
+                )
+            same_direction = previous["direction"] == buy_direction
+            reentry["same_direction_as_previous"] = int(same_direction)
+            if entry.get("leg_start_time") and previous["leg_start_time"]:
+                reentry["same_market_leg"] = int(
+                    same_direction
+                    and entry.get("leg_direction") == previous["leg_direction"]
+                    and entry["leg_start_time"] == previous["leg_start_time"]
+                )
+        values = {**entry, **reentry}
+        columns = ["opportunity_id", "created_at", *values]
+        conn.execute(
+            f"INSERT INTO opportunity_metrics ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            (opportunity_id, created_at, *values.values()),
+        )
+
+    @staticmethod
+    def _upsert_outcome_metrics(
+        conn: sqlite3.Connection,
+        opportunity_id: str,
+        stamp: str,
+        metrics: typing.Mapping[str, typing.Any],
+    ) -> None:
+        """Outcome metrics; creates the row for pre-instrumentation opportunities."""
+        values = {"outcome_recorded_at": stamp, **metrics}
+        columns = ["opportunity_id", "created_at", *values]
+        updates = ", ".join(f"{name} = excluded.{name}" for name in values)
+        conn.execute(
+            f"INSERT INTO opportunity_metrics ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)}) "
+            f"ON CONFLICT(opportunity_id) DO UPDATE SET {updates}",
+            (opportunity_id, stamp, *values.values()),
+        )
+
     def finalize_opportunity(
         self,
         opportunity_id: str,
@@ -868,6 +1055,7 @@ class OperationalStore:
         observed_premium: float | None,
         detail: str,
         outcome_message: str | None = None,
+        outcome_metrics: typing.Mapping[str, typing.Any] | None = None,
     ) -> bool:
         """Move an ACTIVE opportunity to a terminal status exactly once.
 
@@ -880,6 +1068,10 @@ class OperationalStore:
         if status not in TERMINAL_OPPORTUNITY_STATUSES:
             raise StoreError(f"{status!r} is not a terminal opportunity status")
         message = clean_message(outcome_message) if outcome_message else None
+        metrics = (
+            None if outcome_metrics is None
+            else validate_metrics(outcome_metrics, OUTCOME_METRIC_COLUMNS)
+        )
         stamp = outcome_at.isoformat()
         with self._tx() as conn:
             cursor = conn.execute(
@@ -916,6 +1108,8 @@ class OperationalStore:
                     "created_at) VALUES (?, 'telegram', ?, 'PENDING', 0, ?, ?)",
                     (opportunity_id, f"outcome:{opportunity_id}:{status}", message, stamp),
                 )
+            if metrics is not None:
+                self._upsert_outcome_metrics(conn, opportunity_id, stamp, metrics)
             return True
 
     # ------------------------------------------------- data-quality events

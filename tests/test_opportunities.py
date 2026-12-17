@@ -262,7 +262,7 @@ def test_v1_database_migrates_to_current_with_backup_and_preserved_rows(tmp_path
     raw.commit()  # data may still live only in the WAL while this stays open
 
     migrated = OperationalStore(path)
-    assert migrated.schema_version() == 3
+    assert migrated.schema_version() == 4
     assert "opportunities" in migrated.table_names()
     old = migrated.get_notification("tg-old")
     assert old["status"] == "DELIVERED" and old["message_text"] is None

@@ -138,6 +138,8 @@ def detect_failed_breakout_rejection(
         exit_logic=exit_logic,
         evidence=evidence,
         expiry=confirming_candle.start + _expiry(thresholds),
+        breakout_at=rejection_candle.start,
+        retest_price=extreme,
     )
     return outcome
 

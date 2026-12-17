@@ -77,6 +77,12 @@ class SetupCandidate:
     expiry: typing.Any = None  # tz-aware exchange datetime
     status: str = STATUS_ACTIVE
     oi_unwinding_evidence: str | None = None
+    # Descriptive only (entry-quality instrumentation); never used by any
+    # decision. Breakout: start of the breakout candle and the retest extreme
+    # (low for bullish, high for bearish). Rejection: start of the rejection
+    # candle and its probe extreme beyond the reference.
+    breakout_at: typing.Any = None
+    retest_price: float | None = None
 
     def is_expired_as_of(self, exchange_now: typing.Any) -> bool:
         return self.expiry is not None and exchange_now is not None and exchange_now > self.expiry
