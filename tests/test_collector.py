@@ -502,3 +502,31 @@ def test_pause_does_not_consume_reconnect_attempts():
     health = collector.health_snapshot()
     assert health["stats"]["reconnect_attempts"] <= 1
     assert health["reconnect_exhausted"] is True
+
+
+def test_live_factory_passes_the_pause_window_to_the_collector():
+    """Regression: live() accepted pause_window but never forwarded it."""
+    class NeverAuthorize:
+        def authorize_market_data_feed(self):
+            raise AssertionError("must not authorize during the pause window")
+
+    collector = MarketDataCollector.live(
+        rest_client=NeverAuthorize(), instrument_keys=["NSE_INDEX|Nifty 50"],
+        mode="full", stale_after_seconds=15, chunk_size=500,
+        reconnect_base_seconds=0.0, reconnect_max_attempts=1,
+        pause_window=PAUSE,
+    )
+    assert collector._pause_window == PAUSE
+    collector._clock = lambda: at(20, 30)
+    stop = threading.Event()
+
+    class StopOnSleep(FakeSleep):
+        async def __call__(self, seconds: float) -> None:
+            await super().__call__(seconds)
+            stop.set()
+
+    collector._sleep = StopOnSleep()
+    run_until(stop, collector)
+    health = collector.health_snapshot()
+    assert health["stats"]["unexpected_errors"] == 0
+    assert health["stats"]["connect_count"] == 0
