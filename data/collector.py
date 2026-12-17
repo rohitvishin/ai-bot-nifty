@@ -140,6 +140,7 @@ class MarketDataCollector:
             reconnect_base_seconds=reconnect_base_seconds,
             reconnect_max_attempts=reconnect_max_attempts,
             clock=lambda: dt.datetime.now(zone),
+            pause_window=pause_window,
         )
 
     # ------------------------------------------------------------------ store access
