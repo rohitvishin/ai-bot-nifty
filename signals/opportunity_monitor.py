@@ -43,9 +43,12 @@ from data.operational_store import (
     OPPORTUNITY_MANUAL_REVIEW,
     OPPORTUNITY_STOP_LOSS_HIT,
     OPPORTUNITY_TARGET_HIT,
+    OUTCOME_METRIC_COLUMNS,
     OperationalStore,
+    validate_metrics,
 )
 from notifications.message_formatter import OutcomeView, PlaceholderError, format_outcome
+from signals.entry_metrics import build_outcome_metrics
 
 logger = logging.getLogger("nifty-signal-engine.monitor")
 
@@ -140,12 +143,18 @@ class OpportunityMonitor:
         settings: MonitorSettings,
         clock: typing.Callable[[], dt.datetime],
         segment_provider: typing.Callable[[], str | None] | None = None,
+        outcome_context: typing.Callable[
+            [typing.Mapping[str, typing.Any], dt.datetime], typing.Mapping[str, typing.Any]
+        ] | None = None,
     ):
         settings.validate()
         self._store = store
         self._settings = settings
         self._clock = clock
         self._segment_provider = segment_provider
+        # Analysis-only: returns {"underlying_price": ..., "five_minute_regime": ...}
+        # for the moment an outcome is recorded. Never affects the outcome.
+        self._outcome_context = outcome_context
         self._lock = threading.RLock()
         self._active: dict[str, list[dict[str, typing.Any]]] = {}
         self._finalized: set[str] = set()
@@ -155,6 +164,7 @@ class OpportunityMonitor:
             "observations_ignored": 0,
             "finalized": 0,
             "errors": 0,
+            "metrics_errors": 0,
         }
 
     # -------------------------------------------------------------- state
@@ -326,6 +336,34 @@ class OpportunityMonitor:
                 )
         self._finalize(opportunity, status, exchange_time, observation.ltp, detail, message)
 
+    def _outcome_metrics(
+        self, opportunity: typing.Mapping[str, typing.Any], outcome_at: dt.datetime
+    ) -> dict[str, typing.Any] | None:
+        """Outcome instrumentation; any failure yields None (stored as NULL)."""
+        try:
+            context = (
+                dict(self._outcome_context(opportunity, outcome_at) or {})
+                if self._outcome_context is not None else {}
+            )
+            entry = self._store.get_opportunity_metrics(opportunity["opportunity_id"]) or {}
+            metrics = build_outcome_metrics(
+                signal_at=dt.datetime.fromisoformat(opportunity["signal_timestamp"]),
+                outcome_at=outcome_at,
+                buy_direction=opportunity["direction"],
+                breakout_reference=entry.get("breakout_reference"),
+                underlying_price=context.get("underlying_price"),
+                five_minute_regime=context.get("five_minute_regime"),
+            )
+            # Validate here so a bad metric can never make the finalize fail.
+            return validate_metrics(metrics, OUTCOME_METRIC_COLUMNS)
+        except Exception:
+            self.stats["metrics_errors"] += 1
+            logger.exception(
+                "Outcome metrics for %s could not be computed; stored as NULL",
+                opportunity.get("opportunity_id"),
+            )
+            return None
+
     def _finalize(
         self,
         opportunity: typing.Mapping[str, typing.Any],
@@ -340,9 +378,11 @@ class OpportunityMonitor:
             if opportunity_id in self._finalized:
                 return False
             self._finalized.add(opportunity_id)  # claim before touching the store
+        metrics = self._outcome_metrics(opportunity, outcome_at)
         try:
             changed = self._store.finalize_opportunity(
-                opportunity_id, status, outcome_at, observed_premium, detail, message
+                opportunity_id, status, outcome_at, observed_premium, detail, message,
+                outcome_metrics=metrics,
             )
         except Exception:
             with self._lock:

@@ -18,6 +18,12 @@ a new signal is skipped (log `SIGNAL_SKIPPED_ACTIVE_OPPORTUNITY`, with the activ
 signal id) until the active one reaches a terminal status (TARGET_HIT,
 STOP_LOSS_HIT, CLOSED_BY_TIME or MANUAL_REVIEW). The check reads SQLite and runs
 inside the recording transaction, so it survives restarts and cannot be raced.
+Entry-quality instrumentation (analysis only, schema v4): each opportunity gets
+one `opportunity_metrics` row with its market leg, EMA20/ATR distances, breakout
+extension, re-entry context and, at the outcome, duration, NIFTY price and
+whether the breakout level was reclaimed. Nothing in it affects a signal; values
+that cannot be measured are NULL, and opportunities from before v4 have no row.
+Exact definitions are in `signals/entry_metrics.py`.
 Earlier phases: Upstox REST authentication and NIFTY
 instrument mapping, the protobuf v3 market-data feed collector with reconnect
 and staleness handling, in-memory 1m candles with derived 5m/15m series and

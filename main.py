@@ -18,7 +18,7 @@ import os
 import signal
 import sys
 import threading
-from typing import Any
+from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from broker import instruments
@@ -48,12 +48,15 @@ from intelligence.opportunity_scoring import (
 from options.contract_selector import select_contract
 from options.option_evaluator import build_quote_views, option_settings_from_config
 from data.operational_store import (
+    ENTRY_METRIC_COLUMNS,
     OperationalStore,
     OpportunityDraft,
     RecordOutcome,
     StoreError,
     signal_id_for,
+    validate_metrics,
 )
+from signals.entry_metrics import LatestValue, build_entry_metrics, five_minute_regime
 from data.market_status import MarketStatusPoller
 from notifications.dispatcher import DispatchSettings, NotificationDispatcher
 from notifications.lifecycle import (
@@ -331,6 +334,56 @@ def write_heartbeat(path: str) -> None:
         logger.debug("Could not write heartbeat file %s", path)
 
 
+# Outcome context is only taken live: an outcome recorded later than this
+# (for example CLOSED_BY_TIME applied on the next start) gets NULL instead.
+OUTCOME_CONTEXT_MAX_LAG_SECONDS = 60.0
+# A 5m regime label is recomputed on every new 5m candle; older is stale.
+FIVE_MINUTE_REGIME_MAX_AGE_SECONDS = 360.0
+
+
+def compute_entry_metrics(
+    decision: Any,
+    candidates: Sequence[Any],
+    candles_1m: Sequence[Any],
+    price_features: Mapping[str, Any],
+    session_open: str,
+) -> dict[str, Any] | None:
+    """Entry-quality metrics for a decision; None on any failure (never raises)."""
+    try:
+        candidate = next(
+            (c for c in candidates if c.candidate_id == decision.setup_candidate_id),
+            None,
+        )
+        plan = decision.plan
+        if candidate is None or plan is None:
+            return None
+
+        def feature(name: str) -> float | None:
+            result = price_features.get(name)
+            return result.value if result is not None and result.available else None
+
+        metrics = build_entry_metrics(
+            direction=candidate.direction,
+            signal_at=decision.decided_at,
+            spot=plan.spot_at_decision,
+            reference=candidate.reference_level,
+            invalidation=plan.spot_invalidation,
+            breakout_at=getattr(candidate, "breakout_at", None),
+            retest_price=getattr(candidate, "retest_price", None),
+            candles_1m=candles_1m,
+            atr_value=feature("atr"),
+            ema20_value=feature("ema20"),
+            session_open=dt.time.fromisoformat(session_open),
+        )
+        return validate_metrics(metrics, ENTRY_METRIC_COLUMNS)
+    except Exception:
+        logger.exception(
+            "Entry metrics for %s could not be computed; stored as NULL",
+            getattr(decision, "idempotency_key", None),
+        )
+        return None
+
+
 def _log_skipped_active(
     signal_id: str,
     decision: Any,
@@ -367,6 +420,7 @@ def report_opportunity(
     spot: float | None,
     blocked_alert_keys: set[str],
     skip_logged: set[tuple[str, str]] | None = None,
+    entry_metrics: Callable[[], Mapping[str, Any] | None] | None = None,
 ) -> bool:
     """Build the alert, persist signal + ACTIVE opportunity + PENDING alert.
 
@@ -426,6 +480,8 @@ def report_opportunity(
             "unavailable": list(score.unavailable_components),
         },
         alert_text=text,
+        # Analysis only; evaluated here so skipped signals cost nothing.
+        entry_metrics=entry_metrics() if entry_metrics is not None else None,
     )
     outcome, outcome_id = signal_state.record_signal_outcome(decision, draft)
     if outcome is RecordOutcome.ACTIVE_OPPORTUNITY_EXISTS:
@@ -552,6 +608,28 @@ def run(config: AppConfig) -> int:
         )
         logger.info("Instrument universe: %s", universe.summary())
         keys = [universe.underlying_index.instrument_key] + universe.monitoring_instrument_keys
+        metrics_index_key = universe.underlying_index.instrument_key
+        five_minute_cache = LatestValue()
+
+        def outcome_context(_opportunity: Any, outcome_at: dt.datetime) -> dict[str, Any]:
+            """Live NIFTY context for an outcome (analysis only)."""
+            now = exchange_clock()
+            if abs((now - outcome_at).total_seconds()) > OUTCOME_CONTEXT_MAX_LAG_SECONDS:
+                return {}
+            context: dict[str, Any] = {
+                "five_minute_regime": five_minute_cache.get(
+                    now, FIVE_MINUTE_REGIME_MAX_AGE_SECONDS
+                )
+            }
+            if collector is not None:
+                quote = collector.quote(metrics_index_key)
+                age = collector.quote_age_seconds(metrics_index_key)
+                if (
+                    quote is not None and quote.ltp
+                    and age is not None and age <= config.feed.stale_after_seconds
+                ):
+                    context["underlying_price"] = float(quote.ltp)
+            return context
 
         monitor = OpportunityMonitor(
             store,
@@ -561,6 +639,7 @@ def run(config: AppConfig) -> int:
                 collector.segment_status(config.risk.required_segment)
                 if collector is not None else None
             ),
+            outcome_context=outcome_context,
         )
         # Restart recovery: close opportunities left ACTIVE from earlier dates
         # or past the cutoff (needs no feed), then resume the rest.
@@ -653,9 +732,9 @@ def run(config: AppConfig) -> int:
         option_keys = universe.monitoring_instrument_keys
         prior_option_quotes: dict[str, object] = {}
         last_prior_capture: dt.datetime | None = None
-        regime_classifier = MarketRegimeClassifier(
-            thresholds_from_config(config)
-        )
+        regime_thresholds = thresholds_from_config(config)
+        regime_classifier = MarketRegimeClassifier(regime_thresholds)
+        last_five_minute_start: dt.datetime | None = None
         last_regime_label: str | None = None
         setup_engine = DirectionalSetupEngine(
             setup_thresholds_from_config(config)
@@ -730,6 +809,18 @@ def run(config: AppConfig) -> int:
                 age_lookup=collector.quote_age_seconds,
             )
             index_builder = builders[index_key]
+            # Analysis only: refresh the 5m regime label on each new 5m candle.
+            candles_5m = index_builder.candles("5m")
+            latest_5m = candles_5m[-1].start if candles_5m else None
+            if latest_5m != last_five_minute_start:
+                try:
+                    five_minute_cache.set(
+                        five_minute_regime(candles_5m, regime_thresholds, exchange_now),
+                        exchange_now,
+                    )
+                except Exception:
+                    logger.exception("Five-minute regime could not be computed")
+                last_five_minute_start = latest_5m
             results = {
                 key: quality_monitor.evaluate(
                     key,
@@ -938,6 +1029,10 @@ def run(config: AppConfig) -> int:
                     spot=last_close,
                     blocked_alert_keys=blocked_alert_keys,
                     skip_logged=skip_logged,
+                    entry_metrics=lambda: compute_entry_metrics(
+                        decision, candidates, completed_closes_series,
+                        snapshot.price, config.trading.market_open,
+                    ),
                 )
             logger.info(
                 "Pipeline health: gate=%s index_state=%s candles_1m=%d "

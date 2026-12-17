@@ -64,7 +64,7 @@ def db_path(tmp_path):
 
 # ------------------------------------------------------------------ schema
 def test_schema_contains_only_approved_tables_and_guide_columns(store):
-    assert store.schema_version() == SCHEMA_VERSION == 3
+    assert store.schema_version() == SCHEMA_VERSION == 4
     assert set(store.table_names()) <= ALLOWED_TABLES
     assert set(store.table_names()) >= {
         "signals", "signal_events", "notification_events", "daily_state",
@@ -93,8 +93,25 @@ def test_schema_contains_only_approved_tables_and_guide_columns(store):
         "trading_date", "actual_trade_count", "updated_at"}
     assert set(store.column_names("data_quality_events")) == {
         "id", "event_at", "instrument_key", "event_type", "severity", "summary"}
+    assert set(store.column_names("opportunity_metrics")) == {
+        "opportunity_id", "metrics_version", "created_at",
+        "leg_start_time", "leg_start_price", "leg_direction", "spot_at_signal",
+        "leg_move_points", "leg_move_atr", "ema20_distance_points",
+        "ema20_distance_atr", "breakout_reference", "retest_price",
+        "breakout_to_signal_seconds", "breakout_extension_points",
+        "underlying_risk_points", "atr_at_signal", "ema20_at_signal",
+        "previous_opportunity_id", "previous_opportunity_status",
+        "seconds_since_previous_outcome", "same_direction_as_previous",
+        "same_market_leg", "outcome_recorded_at", "outcome_duration_seconds",
+        "completed_candles_before_outcome", "underlying_price_at_outcome",
+        "breakout_level_reclaimed", "five_minute_market_regime"}
     with pytest.raises(StoreError):
         store.column_names("ticks")
+
+
+# Per-opportunity scalars whose names contain a guarded word but which store
+# no market data: a count of 1m candle closes between signal and outcome.
+SCALAR_COLUMN_EXEMPTIONS = frozenset({"completed_candles_before_outcome"})
 
 
 def test_no_market_data_storage_is_possible_by_construction(store):
@@ -103,6 +120,8 @@ def test_no_market_data_storage_is_possible_by_construction(store):
     for table in store.table_names():
         assert not any(f in table for f in forbidden_fragments)
         for column in store.column_names(table) if table in ALLOWED_TABLES else []:
+            if column in SCALAR_COLUMN_EXEMPTIONS:
+                continue
             assert not any(f in column for f in ("tick", "candle", "ohlc", "feature",
                                                  "volume", "bid", "ask", "ltp"))
     public_methods = [
@@ -440,6 +459,7 @@ def test_inspection_helpers_report_sizes(db_path):
     assert on_disk.size_bytes() and on_disk.size_bytes() > 0
     counts = on_disk.row_counts()
     assert set(counts) == {"signals", "signal_events", "notification_events",
+                           "opportunity_metrics",
                            "daily_state", "data_quality_events", "opportunities"}
     on_disk.close()
     assert OperationalStore(":memory:").size_bytes() is None

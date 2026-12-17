@@ -134,6 +134,8 @@ def detect_breakout_retest(
                 f"holds above the broken level",
             ),
             expiry=confirming_candle.start + _expiry(thresholds),
+            breakout_at=breakout_candle.start,
+            retest_price=retest_low,
         )
         outcome.candidate = candidate
         return outcome
@@ -203,6 +205,8 @@ def detect_breakout_retest(
             f"below the broken level",
         ),
         expiry=confirming_candle.start + _expiry(thresholds),
+        breakout_at=breakout_candle.start,
+        retest_price=retest_high,
     )
     outcome.candidate = candidate
     return outcome
