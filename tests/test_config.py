@@ -312,7 +312,7 @@ def test_setup_defaults_overrides_and_validation():
         load_config(env=bad)
 
     bad_buffer = dict(VALID_ENV)
-    bad_buffer["SETUP_BREAKOUT_BUFFER_POINTS"] = "0.1"
+    bad_buffer["SETUP_BREAKOUT_BUFFER_POINTS"] = "0.01"
     with pytest.raises(ConfigError, match="SETUP_BREAKOUT_BUFFER_POINTS"):
         load_config(env=bad_buffer)
 
@@ -549,3 +549,65 @@ def test_feed_pause_window_defaults_off_and_accepts_overnight_window():
 def test_feed_pause_window_validation(overrides, message):
     with pytest.raises(ConfigError, match=message):
         load_config(env=dict(VALID_ENV, **overrides))
+
+
+def test_underlying_defaults_to_nifty_index():
+    config = load_config(env=dict(VALID_ENV))
+    assert config.monitoring.underlying_type == "index"
+    assert config.monitoring.index_name == "NIFTY 50"
+    assert config.startup_summary()["underlying_type"] == "index"
+
+
+def test_underlying_symbol_overrides_legacy_index_name():
+    env = dict(VALID_ENV, UNDERLYING_TYPE="Equity", UNDERLYING_SYMBOL="SUNPHARMA",
+               NIFTY_INDEX_NAME="NIFTY 50")
+    config = load_config(env=env)
+    assert config.monitoring.underlying_type == "equity"
+    assert config.monitoring.index_name == "SUNPHARMA"
+
+
+def test_legacy_index_name_still_used_when_symbol_unset():
+    env = dict(VALID_ENV, NIFTY_INDEX_NAME="NIFTY BANK")
+    assert load_config(env=env).monitoring.index_name == "NIFTY BANK"
+
+
+def test_equity_underlying_requires_a_symbol():
+    with pytest.raises(ConfigError, match="UNDERLYING_SYMBOL"):
+        load_config(env=dict(VALID_ENV, UNDERLYING_TYPE="equity"))
+
+
+def test_invalid_underlying_type_rejected():
+    with pytest.raises(ConfigError, match="UNDERLYING_TYPE"):
+        load_config(env=dict(VALID_ENV, UNDERLYING_TYPE="futures"))
+
+
+def test_min_days_to_expiry_default_override_and_bounds():
+    assert load_config(env=dict(VALID_ENV)).monitoring.min_days_to_expiry == 0
+    config = load_config(env=dict(VALID_ENV, OPTION_MIN_DAYS_TO_EXPIRY="4"))
+    assert config.monitoring.min_days_to_expiry == 4
+    with pytest.raises(ConfigError, match="OPTION_MIN_DAYS_TO_EXPIRY"):
+        load_config(env=dict(VALID_ENV, OPTION_MIN_DAYS_TO_EXPIRY="-1"))
+
+
+def test_display_name_keeps_nifty_label_and_uses_symbol_otherwise():
+    assert load_config(env=dict(VALID_ENV)).monitoring.display_name == "NIFTY"
+    env = dict(VALID_ENV, UNDERLYING_TYPE="equity", UNDERLYING_SYMBOL="sunpharma")
+    assert load_config(env=env).monitoring.display_name == "SUNPHARMA"
+    assert load_config(env=dict(VALID_ENV, UNDERLYING_SYMBOL="Nifty Bank")).monitoring.display_name == "NIFTY BANK"
+
+
+def test_monitor_settings_carry_underlying_label():
+    from signals.opportunity_monitor import monitor_settings_from_config
+    env = dict(VALID_ENV, UNDERLYING_TYPE="equity", UNDERLYING_SYMBOL="SUNPHARMA")
+    assert monitor_settings_from_config(load_config(env=env)).underlying == "SUNPHARMA"
+
+
+def test_point_thresholds_accept_stock_sized_values():
+    env = dict(VALID_ENV, SETUP_BREAKOUT_BUFFER_POINTS="0.65",
+               SETUP_RETEST_TOLERANCE_POINTS="0.65",
+               SETUP_REJECTION_BUFFER_POINTS="0.33",
+               RISK_MAX_SPOT_DRIFT_POINTS="1.6")
+    config = load_config(env=env)
+    assert config.setup.breakout_buffer_points == 0.65
+    assert config.setup.rejection_buffer_points == 0.33
+    assert config.risk.max_spot_drift_points == 1.6

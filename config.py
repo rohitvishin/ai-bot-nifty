@@ -195,8 +195,16 @@ class FeedConfig:
 
 @dataclass(frozen=True)
 class MonitoringConfig:
-    index_name: str
+    index_name: str  # underlying symbol: index name or NSE equity symbol
     strike_span: int
+    underlying_type: str = "index"  # "index" or "equity"
+    min_days_to_expiry: int = 0  # skip expiries closer than this (calendar days)
+
+    @property
+    def display_name(self) -> str:
+        """Underlying label for user-facing text ("NIFTY" for NIFTY 50)."""
+        name = " ".join(self.index_name.upper().split())
+        return "NIFTY" if name == "NIFTY 50" else name
 
 
 @dataclass(frozen=True)
@@ -231,6 +239,8 @@ class AppConfig:
             "max_daily_trades": self.trading.max_daily_trades,
             "alert_score_threshold": self.trading.alert_score_threshold,
             "index_name": self.monitoring.index_name,
+            "underlying_type": self.monitoring.underlying_type,
+            "min_days_to_expiry": self.monitoring.min_days_to_expiry,
             "strike_span": self.monitoring.strike_span,
             "feed_mode": self.feed.mode,
             "feed_pause_window": (
@@ -426,6 +436,24 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
     log_level = _env_str(env, "LOG_LEVEL", "INFO")
     _validate_log_level(log_level)
 
+    underlying_type = _env_str(env, "UNDERLYING_TYPE", "index").lower()
+    if underlying_type not in ("index", "equity"):
+        raise ConfigError(
+            "Configuration variable UNDERLYING_TYPE must be 'index' or 'equity'; "
+            f"got {underlying_type!r}."
+        )
+    # UNDERLYING_SYMBOL wins; NIFTY_INDEX_NAME stays as a backward-compatible
+    # fallback so existing .env files keep working unchanged.
+    explicit_symbol = _env_str(
+        env, "UNDERLYING_SYMBOL", _env_str(env, "NIFTY_INDEX_NAME", "")
+    )
+    if underlying_type == "equity" and not explicit_symbol:
+        raise ConfigError(
+            "UNDERLYING_TYPE=equity requires UNDERLYING_SYMBOL "
+            "(an NSE trading symbol such as SUNPHARMA)."
+        )
+    underlying_symbol = explicit_symbol or "NIFTY 50"
+
     feed_mode = _env_str(env, "FEED_MODE", "full")
     _validate_feed_mode(feed_mode)
     pause_start = _env_str(env, "FEED_PAUSE_START", "")
@@ -526,9 +554,13 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
             ),
         ),
         monitoring=MonitoringConfig(
-            index_name=_env_str(env, "NIFTY_INDEX_NAME", "NIFTY 50"),
+            index_name=underlying_symbol,
             strike_span=_env_int(
                 env, "MONITOR_STRIKE_SPAN", default=15, minimum=1, maximum=100
+            ),
+            underlying_type=underlying_type,
+            min_days_to_expiry=_env_int(
+                env, "OPTION_MIN_DAYS_TO_EXPIRY", default=0, minimum=0, maximum=30
             ),
         ),
         feed=FeedConfig(
@@ -602,7 +634,7 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
             ),
             breakout_buffer_points=_env_float(
                 env, "SETUP_BREAKOUT_BUFFER_POINTS", default=10.0,
-                minimum=0.5, maximum=100.0,
+                minimum=0.05, maximum=100.0,
             ),
             retest_tolerance_points=_env_float(
                 env, "SETUP_RETEST_TOLERANCE_POINTS", default=10.0,
@@ -616,7 +648,7 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
             ),
             rejection_buffer_points=_env_float(
                 env, "SETUP_REJECTION_BUFFER_POINTS", default=5.0,
-                minimum=0.5, maximum=100.0,
+                minimum=0.05, maximum=100.0,
             ),
             confirm_candles=_env_int(
                 env, "SETUP_CONFIRM_CANDLES", default=1, minimum=0, maximum=3
@@ -729,7 +761,7 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
             ),
             max_spot_drift_points=_env_float(
                 env, "RISK_MAX_SPOT_DRIFT_POINTS", default=25.0,
-                minimum=1.0, maximum=1000.0,
+                minimum=0.1, maximum=1000.0,
             ),
         ),
         store=StoreConfig(

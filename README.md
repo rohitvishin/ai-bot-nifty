@@ -246,8 +246,11 @@ scoring -> contract selection -> risk gates -> signal -> Telegram.
 | LOG_LEVEL | no | INFO | Application log level |
 | LOG_DIR | no | logs | Log directory |
 | DIAGNOSTIC_MESSAGES_ENABLED | no | false | Diagnostic Telegram messages (dev only) |
-| NIFTY_INDEX_NAME | no | NIFTY 50 | Index resolved via instrument search |
+| UNDERLYING_TYPE | no | index | Option underlying type: `index` or `equity` (stock options) |
+| UNDERLYING_SYMBOL | no (yes for equity) | NIFTY 50 | Index name or NSE trading symbol (e.g. SUNPHARMA), resolved via instrument search |
+| NIFTY_INDEX_NAME | no | NIFTY 50 | Legacy fallback for UNDERLYING_SYMBOL |
 | MONITOR_STRIKE_SPAN | no | 15 | Strikes each side of ATM monitored |
+| OPTION_MIN_DAYS_TO_EXPIRY | no | 0 | Skip expiries fewer than N calendar days away (use 3-5 for physically settled stock options) |
 | FEED_MODE | no | full | Feed subscription mode (ltpc/full) |
 | STALE_FEED_SECONDS | no | 15 | Stale threshold per instrument |
 | FEED_CHUNK_SIZE | no | 500 | Max keys per subscribe message |

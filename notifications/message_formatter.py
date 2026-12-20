@@ -139,6 +139,7 @@ class AlertView:
     cautions: tuple[str, ...]
     trades_today: int
     max_daily_trades: int
+    underlying: str = "NIFTY"
 
 
 def build_alert_view(
@@ -150,6 +151,7 @@ def build_alert_view(
     assessment: typing.Any,
     spot: float | None,
     trades_after: int,
+    underlying: str = "NIFTY",
 ) -> AlertView:
     """Assemble an AlertView from in-memory pipeline artifacts (no IO)."""
     plan = decision.plan
@@ -206,6 +208,7 @@ def build_alert_view(
         cautions=tuple(cautions),
         trades_today=trades_after,
         max_daily_trades=decision.max_daily_trades,
+        underlying=underlying,
     )
 
 
@@ -221,10 +224,11 @@ def format_alert(view: AlertView) -> str:
         bid_ask = f"{_num(view.bid, 'bid')} / {_num(view.ask, 'ask')}"
     else:
         bid_ask = "unavailable"
+    name = _text(view.underlying, "underlying")
     lines = [
-        "NIFTY SIGNAL ENGINE",
+        f"{name} SIGNAL ENGINE",
         "",
-        f"BUY NIFTY {view.option_type}",
+        f"BUY {name} {view.option_type}",
         f"Signal ID: {_text(view.signal_id, 'signal id')}",
         f"Time: {format_timestamp(view.decided_at)}",
         f"Regime: {_text(view.regime, 'regime')}",
@@ -235,7 +239,7 @@ def format_alert(view: AlertView) -> str:
         "Score parts: " + ", ".join(view.component_summary)
         if view.component_summary else "Score parts: unavailable",
         "",
-        f"NIFTY Spot: {_num(view.spot, 'spot')}",
+        f"{name} Spot: {_num(view.spot, 'spot')}",
         f"Contract: {_text(view.trading_symbol, 'contract')}",
         f"Expiry: {view.expiry.isoformat()}  Strike: {_num(view.strike, 'strike', 0)}",
         f"Option LTP: {_num(view.ltp, 'option LTP')}",
@@ -245,7 +249,7 @@ def format_alert(view: AlertView) -> str:
         f"{_num(view.entry_zone_high, 'entry zone high')}",
         f"Target (premium): {_num(view.target_premium, 'target')}",
         f"Stop-Loss (premium): {_num(view.stop_loss_premium, 'stop-loss')}",
-        f"Invalidation (NIFTY): {_num(view.spot_invalidation, 'invalidation')}",
+        f"Invalidation ({name}): {_num(view.spot_invalidation, 'invalidation')}",
         f"Exit logic: {_clip(_text(view.exit_logic, 'exit logic'))}",
         f"Est. risk: Rs {_num(view.est_net_risk, 'risk', 0)} for {view.lots} lot(s) "
         f"({view.quantity} qty); est. reward/risk "
@@ -284,6 +288,7 @@ class OutcomeView:
     level: float  # target price or stop-loss price
     observed_premium: float
     outcome_at: dt.datetime
+    underlying: str = "NIFTY"
 
 
 def format_outcome(view: OutcomeView) -> str:
@@ -294,7 +299,7 @@ def format_outcome(view: OutcomeView) -> str:
     else:
         raise PlaceholderError(f"no outcome message for status {view.status!r}")
     lines = [
-        "NIFTY OPPORTUNITY UPDATE",
+        f"{_text(view.underlying, 'underlying')} OPPORTUNITY UPDATE",
         "",
         f"Status: {title}",
         f"Opportunity ID: {_text(view.opportunity_id, 'opportunity id')}",

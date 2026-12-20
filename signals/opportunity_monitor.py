@@ -62,6 +62,7 @@ class MonitorSettings:
     max_price_age_seconds: float = 30.0
     max_quote_age_seconds: float = 15.0
     timezone: str = "Asia/Kolkata"
+    underlying: str = "NIFTY"  # label for outcome messages
 
     def validate(self) -> None:
         if self.max_price_age_seconds <= 0 or self.max_quote_age_seconds <= 0:
@@ -77,6 +78,7 @@ def monitor_settings_from_config(config: typing.Any) -> MonitorSettings:
         max_price_age_seconds=float(config.opportunity.max_price_age_seconds),
         max_quote_age_seconds=float(config.feed.stale_after_seconds),
         timezone=str(config.trading.timezone),
+        underlying=str(config.monitoring.display_name),
     )
     settings.validate()
     return settings
@@ -327,6 +329,7 @@ class OpportunityMonitor:
                         level=level,
                         observed_premium=float(observation.ltp),  # type: ignore[arg-type]
                         outcome_at=exchange_time,
+                        underlying=self._settings.underlying,
                     )
                 )
             except PlaceholderError:

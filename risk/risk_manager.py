@@ -433,7 +433,7 @@ def _evaluate_candidate(
         vetoes.append("no executable ask price; entry reference undefined")
         return result
     if spot is None or spot <= 0:
-        vetoes.append("NIFTY spot price unavailable; risk cannot be sized")
+        vetoes.append("underlying spot price unavailable; risk cannot be sized")
         return result
 
     bullish = option_type == _CE

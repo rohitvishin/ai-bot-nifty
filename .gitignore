@@ -33,3 +33,6 @@ logs/
 .DS_Store
 .idea/
 .vscode/
+
+# Local env backups (contain secrets)
+.env.*.bak

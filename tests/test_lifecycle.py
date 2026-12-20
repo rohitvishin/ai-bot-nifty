@@ -579,3 +579,13 @@ def test_stop_notice_is_still_delivered_after_a_telegram_outage_next_start(engin
     pending = [r for r in store.pending_notifications() if "ENGINE STOPPED" in r["message_text"]]
     assert len(pending) == 1 and pending[0]["status"] == "FAILED"
     store.close()
+
+
+def test_lifecycle_notices_use_the_configured_underlying_label():
+    assert format_engine_started(started_view(underlying="SUNPHARMA")).startswith("SUNPHARMA SIGNAL ENGINE")
+    stopped = StoppedView(AT, "shutdown", "", 0, 2, 0, underlying="SUNPHARMA")
+    assert format_engine_stopped(stopped).startswith("SUNPHARMA SIGNAL ENGINE")
+    import dataclasses
+
+    market = dataclasses.replace(market_view("OPEN"), underlying="SUNPHARMA")
+    assert format_market_event(market).startswith("SUNPHARMA SIGNAL ENGINE")

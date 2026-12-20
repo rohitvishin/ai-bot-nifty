@@ -168,6 +168,8 @@ def discover(config: AppConfig) -> int:
             index_name=config.monitoring.index_name,
             as_of=_exchange_today(config),
             strike_span=config.monitoring.strike_span,
+            underlying_type=config.monitoring.underlying_type,
+            min_days_to_expiry=config.monitoring.min_days_to_expiry,
         )
     except UpstoxAuthError as exc:
         logger.error("Upstox authentication failed: %s", exc)
@@ -252,6 +254,7 @@ def _queue_started_notice(
                 resumed_opportunities=active,
                 warmup_minutes=config.data_quality.warmup_minutes,
                 previous_run_unclean=unclean,
+                underlying=config.monitoring.display_name,
             )
         )
         queue_notice(store, started_key(now), text, now)
@@ -269,6 +272,7 @@ def _queue_market_notice(store, config, transition, trades_today, active) -> Non
                 max_daily_trades=config.trading.max_daily_trades,
                 active_opportunities=active,
                 opportunity_close_time=config.opportunity.close_time,
+                underlying=config.monitoring.display_name,
             )
         )
         if queue_notice(store, market_key(transition.event, transition.at), text, transition.at):
@@ -308,6 +312,7 @@ def _announce_stop_and_flush(
                     trades_today=trades_today,
                     max_daily_trades=config.trading.max_daily_trades,
                     active_opportunities=active,
+                    underlying=config.monitoring.display_name,
                 )
             )
             queue_notice(store, stopped_key(kind, now), text, now)
@@ -421,6 +426,7 @@ def report_opportunity(
     blocked_alert_keys: set[str],
     skip_logged: set[tuple[str, str]] | None = None,
     entry_metrics: Callable[[], Mapping[str, Any] | None] | None = None,
+    underlying: str = "NIFTY",
 ) -> bool:
     """Build the alert, persist signal + ACTIVE opportunity + PENDING alert.
 
@@ -454,6 +460,7 @@ def report_opportunity(
             build_alert_view(
                 signal_id, decision, regime.regime, candidate, score,
                 assessment, spot, trades_after,
+                underlying=underlying,
             )
         )
     except PlaceholderError as exc:
@@ -605,6 +612,8 @@ def run(config: AppConfig) -> int:
             index_name=config.monitoring.index_name,
             as_of=_exchange_today(config),
             strike_span=config.monitoring.strike_span,
+            underlying_type=config.monitoring.underlying_type,
+            min_days_to_expiry=config.monitoring.min_days_to_expiry,
         )
         logger.info("Instrument universe: %s", universe.summary())
         keys = [universe.underlying_index.instrument_key] + universe.monitoring_instrument_keys
@@ -1029,6 +1038,7 @@ def run(config: AppConfig) -> int:
                     spot=last_close,
                     blocked_alert_keys=blocked_alert_keys,
                     skip_logged=skip_logged,
+                    underlying=config.monitoring.display_name,
                     entry_metrics=lambda: compute_entry_metrics(
                         decision, candidates, completed_closes_series,
                         snapshot.price, config.trading.market_open,
@@ -1130,7 +1140,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
     parser.add_argument(
         "--discover",
         action="store_true",
-        help="Verify Upstox authentication and print the NIFTY instrument "
+        help="Verify Upstox authentication and print the underlying instrument "
         "mapping and ATM monitoring universe, then exit.",
     )
     args = parser.parse_args(argv)

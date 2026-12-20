@@ -92,11 +92,12 @@ class StartedView:
     resumed_opportunities: int
     warmup_minutes: int
     previous_run_unclean: bool
+    underlying: str = "NIFTY"
 
 
 def format_engine_started(view: StartedView) -> str:
     lines = [
-        "NIFTY SIGNAL ENGINE",
+        f"{view.underlying} SIGNAL ENGINE",
         "",
         "STATUS: ENGINE STARTED",
         f"Time: {format_timestamp(view.at)}",
@@ -124,6 +125,7 @@ class StoppedView:
     trades_today: int
     max_daily_trades: int
     active_opportunities: int
+    underlying: str = "NIFTY"
 
 
 _STOP_TEXT = {
@@ -137,7 +139,7 @@ _STOP_TEXT = {
 def format_engine_stopped(view: StoppedView) -> str:
     reason = _STOP_TEXT.get(view.kind, "Stopped.")
     lines = [
-        "NIFTY SIGNAL ENGINE",
+        f"{view.underlying} SIGNAL ENGINE",
         "",
         "STATUS: ENGINE STOPPED",
         f"Time: {format_timestamp(view.at)}",
@@ -163,6 +165,7 @@ class MarketView:
     max_daily_trades: int
     active_opportunities: int
     opportunity_close_time: str
+    underlying: str = "NIFTY"
 
 
 def format_market_event(view: MarketView) -> str:
@@ -180,7 +183,7 @@ def format_market_event(view: MarketView) -> str:
             f"{view.opportunity_close_time} if neither level is hit."
         )
     lines = [
-        "NIFTY SIGNAL ENGINE",
+        f"{view.underlying} SIGNAL ENGINE",
         "",
         title,
         f"Segment: {view.segment}",

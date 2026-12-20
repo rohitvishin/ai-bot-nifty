@@ -28,6 +28,10 @@ from broker.upstox_client import UpstoxClient
 CE = "CE"
 PE = "PE"
 
+UNDERLYING_INDEX = "index"
+UNDERLYING_EQUITY = "equity"
+UNDERLYING_TYPES = (UNDERLYING_INDEX, UNDERLYING_EQUITY)
+
 
 class InstrumentResolutionError(Exception):
     """The requested instrument could not be resolved from valid metadata."""
@@ -39,6 +43,8 @@ class InstrumentDataError(Exception):
 
 @dataclass(frozen=True)
 class IndexInstrument:
+    """The option underlying: an NSE index or, for stock options, an NSE equity."""
+
     instrument_key: str
     trading_symbol: str
     name: str
@@ -184,10 +190,60 @@ def resolve_index(client: UpstoxClient, index_name: str) -> IndexInstrument:
     )
 
 
+def resolve_equity(client: UpstoxClient, symbol: str) -> IndexInstrument:
+    """Resolve an NSE equity (e.g. SUNPHARMA) as the option underlying.
+
+    Equities match on trading symbol only: Upstox returns the company name
+    (e.g. "SUN PHARMACEUTICAL IND L") in `name`. Only NSE_EQ rows qualify.
+    """
+    rows = list(client.iter_search(query=symbol, exchanges="NSE", segments="EQ"))
+    target = _normalize_name(symbol)
+    exact = [
+        row
+        for row in rows
+        if _normalize_name(row.get("trading_symbol")) == target
+        and row.get("segment") == "NSE_EQ"
+    ]
+
+    if not exact:
+        raise InstrumentResolutionError(
+            f"equity {symbol!r} not found in NSE EQ instrument search "
+            f"({len(rows)} candidate rows returned; no identifier guessed)"
+        )
+    row = exact[0]
+    return IndexInstrument(
+        instrument_key=str(_require(row, "instrument_key")),
+        trading_symbol=str(_require(row, "trading_symbol")),
+        name=str(_require(row, "name")),
+        segment="NSE_EQ",
+    )
+
+
+def resolve_underlying(
+    client: UpstoxClient, name: str, underlying_type: str = UNDERLYING_INDEX
+) -> IndexInstrument:
+    """Resolve the option underlying by type: an NSE index or an NSE equity."""
+    if underlying_type == UNDERLYING_INDEX:
+        return resolve_index(client, name)
+    if underlying_type == UNDERLYING_EQUITY:
+        return resolve_equity(client, name)
+    raise InstrumentResolutionError(
+        f"unsupported underlying type {underlying_type!r}; "
+        f"expected one of {', '.join(UNDERLYING_TYPES)}"
+    )
+
+
 def resolve_active_expiry(
-    expiry_values: typing.Iterable[typing.Any], as_of: dt.date
+    expiry_values: typing.Iterable[typing.Any],
+    as_of: dt.date,
+    min_days_to_expiry: int = 0,
 ) -> dt.date:
-    """Earliest expiry on/after `as_of`; implements expiry rollover."""
+    """Earliest expiry on/after `as_of`; implements expiry rollover.
+
+    `min_days_to_expiry` (calendar days) skips expiries that are too close,
+    e.g. to avoid holding physically settled stock options into expiry week.
+    0 keeps the nearest expiry, including today's.
+    """
     expiries = sorted(
         {
             _parse_date(value, "expiry")
@@ -201,7 +257,14 @@ def resolve_active_expiry(
             f"all option contracts are expired as of {as_of.isoformat()}; "
             "no active expiry available from instrument metadata"
         )
-    return upcoming[0]
+    eligible = [e for e in upcoming if (e - as_of).days >= min_days_to_expiry]
+    if not eligible:
+        raise InstrumentDataError(
+            f"no option expiry is at least {min_days_to_expiry} days after "
+            f"{as_of.isoformat()} (latest listed: {upcoming[-1].isoformat()}); "
+            "lower OPTION_MIN_DAYS_TO_EXPIRY"
+        )
+    return eligible[0]
 
 
 def infer_strike_interval(strikes: typing.Iterable[float]) -> float:
@@ -239,6 +302,7 @@ def build_option_universe(
     as_of: dt.date,
     strike_span: int,
     expiry: dt.date | None = None,
+    min_days_to_expiry: int = 0,
 ) -> OptionUniverse:
     """Build the ATM-centred monitoring universe for CE and PE contracts."""
     rows = client.get_option_contracts(index.instrument_key)
@@ -258,7 +322,7 @@ def build_option_universe(
         )
 
     active_expiry = expiry or resolve_active_expiry(
-        (row.get("expiry") for row in rows), as_of
+        (row.get("expiry") for row in rows), as_of, min_days_to_expiry
     )
     at_expiry = [c for c in parsed if c.expiry == active_expiry]
     if not at_expiry:
@@ -310,7 +374,8 @@ def _quote_for_key(quotes: dict, instrument_key: str) -> typing.Optional[dict]:
     """Fetch a quote by instrument key, tolerating Upstox key-format drift.
 
     Instrument metadata uses pipe-separated keys ("NSE_INDEX|Nifty 50") while
-    quote responses key entries by colon form ("NSE_INDEX:Nifty 50").
+    quote responses key entries by colon form ("NSE_INDEX:Nifty 50"), or by
+    trading symbol for equities ("NSE_EQ:SUNPHARMA").
     """
     if not isinstance(quotes, dict):
         return None
@@ -319,7 +384,14 @@ def _quote_for_key(quotes: dict, instrument_key: str) -> typing.Optional[dict]:
         return quote
     colon_key = instrument_key.replace("|", ":")
     quote = quotes.get(colon_key)
-    return quote if isinstance(quote, dict) else None
+    if isinstance(quote, dict):
+        return quote
+    # Equities are keyed by trading symbol ("NSE_EQ:SUNPHARMA"); the ISIN-based
+    # instrument key is only present in each entry's `instrument_token`.
+    for candidate in quotes.values():
+        if isinstance(candidate, dict) and candidate.get("instrument_token") == instrument_key:
+            return candidate
+    return None
 
 
 def discover_universe(
@@ -327,14 +399,16 @@ def discover_universe(
     index_name: str,
     as_of: dt.date,
     strike_span: int,
+    underlying_type: str = UNDERLYING_INDEX,
+    min_days_to_expiry: int = 0,
 ) -> OptionUniverse:
-    """End-to-end discovery: index -> LTP -> active expiry -> monitoring set."""
-    index = resolve_index(client, index_name)
+    """End-to-end discovery: underlying -> LTP -> active expiry -> monitoring set."""
+    index = resolve_underlying(client, index_name, underlying_type)
     quotes = client.get_ltp([index.instrument_key])
     quote = _quote_for_key(quotes, index.instrument_key)
     if quote is None or quote.get("last_price") is None:
         raise InstrumentDataError(
-            "index LTP unavailable from the market-quote API; cannot compute "
+            "underlying LTP unavailable from the market-quote API; cannot compute "
             "the ATM strike (no value fabricated)"
         )
     return build_option_universe(
@@ -343,4 +417,5 @@ def discover_universe(
         index_ltp=float(quote["last_price"]),
         as_of=as_of,
         strike_span=strike_span,
+        min_days_to_expiry=min_days_to_expiry,
     )

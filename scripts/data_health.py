@@ -85,6 +85,8 @@ def main() -> int:
             index_name=config.monitoring.index_name,
             as_of=dt.datetime.now(ZoneInfo(config.trading.timezone)).date(),
             strike_span=config.monitoring.strike_span,
+            underlying_type=config.monitoring.underlying_type,
+            min_days_to_expiry=config.monitoring.min_days_to_expiry,
         )
     except Exception as exc:
         print(f"Instrument discovery failed: {exc}", file=sys.stderr)

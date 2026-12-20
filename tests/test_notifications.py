@@ -451,3 +451,13 @@ def test_dispatch_settings_validation():
                 dict(retry_base_seconds=0), dict(retry_base_seconds=10, retry_max_seconds=5)):
         with pytest.raises(ValueError):
             DispatchSettings(**bad).validate()
+
+
+def test_alert_and_outcome_use_the_configured_underlying_label(bundle):
+    text = format_alert(make_view(bundle, underlying="SUNPHARMA"))
+    for fragment in ("SUNPHARMA SIGNAL ENGINE", "BUY SUNPHARMA CE",
+                     "SUNPHARMA Spot:", "Invalidation (SUNPHARMA):"):
+        assert fragment in text, fragment
+    assert "NIFTY SIGNAL ENGINE" not in text and "BUY NIFTY" not in text
+    outcome = format_outcome(dataclasses.replace(outcome_view(), underlying="SUNPHARMA"))
+    assert outcome.splitlines()[0] == "SUNPHARMA OPPORTUNITY UPDATE"
