@@ -43,19 +43,21 @@ class StubCandidate:
 
 def make_score() -> OpportunityScore:
     components = {
-        "market_structure_regime": ComponentScore(25.0, 25.0, True, "d"),
-        "setup_quality": ComponentScore(18.0, 20.0, True, "d"),
-        "momentum": ComponentScore(12.0, 15.0, True, "d"),
-        "option_premium_confirmation": ComponentScore(12.0, 15.0, True, "d"),
-        "vwap_price_location": ComponentScore(0.0, 10.0, False, "d"),
-        "participation_volume_oi": ComponentScore(8.0, 10.0, True, "d"),
+        "market_structure_regime": ComponentScore(10.0, 10.0, True, "d"),
+        "breakout_retest_quality": ComponentScore(13.0, 15.0, True, "d"),
+        "momentum": ComponentScore(8.0, 10.0, True, "d"),
+        "leg_maturity": ComponentScore(15.0, 15.0, True, "d"),
+        "remaining_room": ComponentScore(12.0, 15.0, True, "d"),
+        "timeframe_alignment": ComponentScore(10.0, 10.0, True, "d"),
+        "option_contract_quality": ComponentScore(8.0, 10.0, True, "d"),
+        "participation_oi_volume": ComponentScore(0.0, 10.0, False, "d", 0.0),
         "volatility_suitability": ComponentScore(5.0, 5.0, True, "d"),
     }
     return OpportunityScore(
-        direction="CE", raw_score=80.0, normalized_score=88.9, band="STRONG",
+        direction="CE", raw_score=81.0, normalized_score=81.0, band="GOOD",
         coverage_percent=90.0, available_weight=90.0, component_scores=components,
-        unavailable_components=["vwap_price_location"], explanations=[],
-        scoring_version="1.0", coverage_sufficient=True, alert_eligible_by_score=True,
+        unavailable_components=["participation_oi_volume"], explanations=[],
+        scoring_version="2.0", coverage_sufficient=True, alert_eligible_by_score=True,
     )
 
 

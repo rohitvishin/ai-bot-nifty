@@ -1,360 +1,258 @@
-"""Opportunity-scoring tests (Phase 7): full/partial/no data, conflicting
-evidence, boundaries, CE/PE independence, coverage policy and configurability."""
-
+"""Opportunity scoring v2: points out of 100, signal quality vs data confidence,
+critical inputs, non-overlapping groups, no VWAP, bands and configurability."""
 from __future__ import annotations
 
-import datetime as dt
-from dataclasses import dataclass, make_dataclass
-from zoneinfo import ZoneInfo
+from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 
 from config import load_config
 from features.technical import FeatureResult
+from intelligence import opportunity_scoring as scoring
 from intelligence.opportunity_scoring import (
-    BAND_MODERATE,
-    BAND_POOR,
-    BAND_STRONG,
-    BAND_WEAK,
+    BREAKOUT,
+    CRITICAL_COMPONENTS,
     DIRECTION_CE,
     DIRECTION_PE,
+    LEG,
     MOMENTUM,
-    OPTION_PREMIUM,
+    MTF,
+    OPTION,
     PARTICIPATION,
+    ROOM,
     STRUCTURE,
-    SETUP,
     VOLATILITY,
-    VWAP_LOCATION,
+    BreakoutContext,
+    LegContext,
     MomentumContext,
-    OptionConfirmationContext,
-    OpportunityScore,
+    MtfContext,
+    OptionQualityContext,
     ParticipationContext,
+    RoomContext,
     ScoringSettings,
     ScoringWeights,
     StructureContext,
     VolatilityContext,
-    VwapContext,
     band_for,
     build_scoring_contexts,
     score_opportunity,
     scoring_settings_from_config,
 )
 
-ZONE = ZoneInfo("Asia/Kolkata")
-
 
 def settings(**overrides) -> ScoringSettings:
     params = dict(
-        weights=ScoringWeights(),
-        alert_threshold=75.0,
-        min_coverage_percent=70.0,
+        weights=ScoringWeights(), alert_threshold=75.0, min_data_confidence=70.0,
         min_option_contracts=3,
     )
     params.update(overrides)
     return ScoringSettings(**params)
 
 
-@dataclass(frozen=True)
-class StubCandidate:
-    direction: str
-    setup_type: str
-    reference_level: float
-    entry_trigger: float
-    invalidation_level: float
-    detected_at: object = None
-    expiry: object = None
-
-
-def full_contexts(direction=DIRECTION_CE, *, setup=True):
+def full_contexts(direction=DIRECTION_CE):
     return dict(
         direction=direction,
         market_context=StructureContext(
-            regime=(
-                "TRENDING_BULLISH" if direction == DIRECTION_CE
-                else "TRENDING_BEARISH"
-            ),
-            regime_available=True,
-            range_position=1.0 if direction == DIRECTION_CE else 0.0,
-            range_position_available=True,
+            "TRENDING_BULLISH" if direction == DIRECTION_CE else "TRENDING_BEARISH", True
         ),
-        setup_candidate=(
-            StubCandidate(
-                direction="BULLISH" if direction == DIRECTION_CE else "BEARISH",
-                setup_type="BREAKOUT_RETEST",
-                reference_level=100.0,
-                entry_trigger=110.0,
-                invalidation_level=95.0,
-            )
-            if setup
-            else None
+        breakout_context=BreakoutContext(1.0, "CLEAN_BREAKOUT_RETEST"),
+        momentum_features=MomentumContext(1.0, ("EMA20/EMA50", "RSI")),
+        leg_context=LegContext("FRESH"),
+        room_context=RoomContext(True, room_ratio=3.5, open_room=False, min_ratio=1.0, full_credit_ratio=3.0),
+        mtf_context=MtfContext("STRONG"),
+        option_context=OptionQualityContext(
+            spread_percent=0.0, quote_age_seconds=0.0, delta_abs=0.5, days_to_expiry=5
         ),
-        momentum_features=MomentumContext(
-            direction_agreement=1.0,
-            contributing_indicators=("EMA20/EMA50", "RSI"),
-        ),
-        option_confirmation=OptionConfirmationContext(
-            premium_alignment=1.0, contracts_covered=6,
-        ),
-        vwap_context=VwapContext(
-            vwap_offset=1.0 if direction == DIRECTION_CE else -1.0,
-        ),
-        participation_context=ParticipationContext(
-            oi_alignment=1.0, volume_alignment=1.0,
-        ),
-        volatility_context=VolatilityContext(
-            expansion_ratio=1.0, expansion_available=True,
-        ),
+        participation_context=ParticipationContext(1.0, 1.0, 1.0, premium_contracts=6),
+        volatility_context=VolatilityContext(1.0, True),
     )
 
 
-def score(direction=DIRECTION_CE, contexts=None, config=None, **overrides):
-    contexts = contexts or full_contexts(direction)
-    contexts = {**contexts, **overrides}
-    return score_opportunity(
-        direction=contexts["direction"],
-        market_context=contexts["market_context"],
-        setup_candidate=contexts["setup_candidate"],
-        momentum_features=contexts["momentum_features"],
-        option_confirmation=contexts["option_confirmation"],
-        vwap_context=contexts["vwap_context"],
-        participation_context=contexts["participation_context"],
-        volatility_context=contexts["volatility_context"],
-        config=config or settings(),
-    )
+def score(direction=DIRECTION_CE, config=None, **overrides):
+    contexts = {**full_contexts(direction), **overrides}
+    return score_opportunity(config=config or settings(), **contexts)
 
 
-def test_weights_validation_rejects_bad_values():
-    with pytest.raises(ValueError):
-        ScoringWeights(structure_regime=-1).validate()
-    with pytest.raises(ValueError):
-        ScoringWeights(
-            structure_regime=0, setup_quality=0, momentum=0, option_premium=0,
-            vwap_location=0, participation=0, volatility_suitability=0,
-        ).validate()
+def test_weights_must_total_100_and_be_non_negative():
+    with pytest.raises(ValueError, match="total 100"):
+        ScoringWeights(structure=20.0).validate()
+    with pytest.raises(ValueError, match="non-negative"):
+        ScoringWeights(structure=-1.0, breakout=26.0).validate()
+    assert ScoringWeights().total == pytest.approx(100.0)
 
 
 def test_direction_must_be_ce_or_pe():
-    with pytest.raises(ValueError):
-        score(direction="XX")
+    with pytest.raises(ValueError, match="direction"):
+        score(direction="BUY")
 
 
-def test_full_data_scores_ce_at_maximum_with_all_components():
-    result = score(DIRECTION_CE)
-    assert isinstance(result, OpportunityScore)
-    assert result.raw_score == pytest.approx(100.0)
-    assert result.available_weight == pytest.approx(100.0)
+def test_perfect_evidence_scores_100_with_full_confidence_and_is_eligible():
+    result = score()
     assert result.normalized_score == pytest.approx(100.0)
-    assert result.band == BAND_STRONG
-    assert result.coverage_percent == pytest.approx(100.0)
-    assert result.unavailable_components == []
-    assert result.coverage_sufficient is True
-    assert result.alert_eligible_by_score is True
-    assert result.scoring_version == "1.0"
-    for name, component in result.component_scores.items():
-        assert component.available and component.earned == pytest.approx(component.maximum)
-    assert {name for name in result.component_scores} == {
-        STRUCTURE, SETUP, MOMENTUM, OPTION_PREMIUM, VWAP_LOCATION,
-        PARTICIPATION, VOLATILITY,
-    }
+    assert result.signal_quality == result.normalized_score
+    assert result.data_confidence == pytest.approx(100.0)
+    assert result.band == "HIGH" and result.alert_eligible_by_score
+    assert not result.critical_missing and not result.unavailable_components
+    assert result.scoring_version == "2.0"
 
 
-def test_pe_scores_independently_with_mirrored_full_contexts():
-    result = score(DIRECTION_PE)
-    assert result.direction == DIRECTION_PE
-    assert result.normalized_score == pytest.approx(100.0)
-    assert result.band == BAND_STRONG
-    assert result.alert_eligible_by_score is True
-    ce_result = score(DIRECTION_CE)
-    pe_lines = " ".join(result.explanations)
-    ce_lines = " ".join(ce_result.explanations)
-    assert "TRENDING_BEARISH" in pe_lines and "TRENDING_BEARISH" not in ce_lines
-    assert "TRENDING_BULLISH" in ce_lines and "TRENDING_BULLISH" not in pe_lines
+def test_pe_scores_independently_with_mirrored_contexts():
+    assert score(DIRECTION_PE).normalized_score == pytest.approx(100.0)
+    contrary = score(DIRECTION_PE, market_context=StructureContext("TRENDING_BULLISH", True))
+    assert contrary.component_scores[STRUCTURE].earned == 0.0
+    assert contrary.normalized_score == pytest.approx(90.0)
 
 
+def test_missing_inputs_lower_the_score_and_never_renormalise_it_upward():
+    """v1 divided by the available weight, so sparse data could look stronger."""
+    result = score(participation_context=ParticipationContext(None, None))
+    assert PARTICIPATION in result.unavailable_components
+    assert result.normalized_score == pytest.approx(90.0)  # 100 - the 10 missing points
+    assert result.normalized_score < score().normalized_score
+    assert result.data_confidence == pytest.approx(90.0)
 
-def test_partial_data_excludes_unavailable_from_denominator_and_lists_them():
-    contexts = full_contexts(DIRECTION_CE)
-    contexts["vwap_context"] = VwapContext(vwap_offset=None)
-    contexts["volatility_context"] = VolatilityContext(
-        expansion_ratio=None, expansion_available=False
+
+def test_signal_quality_and_data_confidence_are_independent():
+    weak_but_complete = score(breakout_context=BreakoutContext(0.2), leg_context=LegContext("MATURE"))
+    sparse_but_strong = score(
+        participation_context=ParticipationContext(None, None),
+        volatility_context=VolatilityContext(None, False),
     )
-    result = score(DIRECTION_CE, contexts=contexts)
-    assert set(result.unavailable_components) == {VWAP_LOCATION, VOLATILITY}
-    assert result.available_weight == pytest.approx(85.0)
-    assert result.raw_score == pytest.approx(85.0)
-    assert result.normalized_score == pytest.approx(100.0)
-    assert result.coverage_percent == pytest.approx(85.0)
-    assert result.coverage_sufficient is True
-    assert result.alert_eligible_by_score is True
-    assert result.component_scores[VWAP_LOCATION].earned == 0.0
-    assert result.component_scores[VWAP_LOCATION].available is False
+    assert weak_but_complete.data_confidence == pytest.approx(100.0)
+    assert weak_but_complete.signal_quality < sparse_but_strong.signal_quality
+    assert sparse_but_strong.data_confidence == pytest.approx(85.0)
 
 
-def test_low_coverage_blocks_eligibility_even_at_full_normalized_score():
-    contexts = full_contexts(DIRECTION_CE)
-    contexts["vwap_context"] = VwapContext(vwap_offset=None)
-    contexts["volatility_context"] = VolatilityContext(
-        expansion_ratio=None, expansion_available=False
+@pytest.mark.parametrize(
+    "override, missing",
+    [
+        ({"breakout_context": BreakoutContext(None)}, BREAKOUT),
+        ({"momentum_features": MomentumContext(None)}, MOMENTUM),
+        ({"leg_context": LegContext(None)}, LEG),
+        ({"room_context": RoomContext(False)}, ROOM),
+        ({"mtf_context": MtfContext(None)}, MTF),
+        ({"option_context": OptionQualityContext()}, OPTION),
+    ],
+)
+def test_missing_critical_input_makes_the_opportunity_ineligible_whatever_its_quality(override, missing):
+    result = score(**override)
+    assert missing in result.critical_missing and missing in CRITICAL_COMPONENTS
+    assert result.signal_quality >= 75.0   # still attractive by quality ...
+    assert not result.alert_eligible_by_score and not result.coverage_sufficient  # ... but not eligible
+
+
+def test_non_critical_gaps_reduce_confidence_and_quality_but_not_eligibility_by_themselves():
+    gaps = dict(
+        market_context=StructureContext(None, False),
+        participation_context=ParticipationContext(None, None),
+        volatility_context=VolatilityContext(None, False),
     )
-    strict = settings(min_coverage_percent=90.0)
-    result = score(DIRECTION_CE, contexts=contexts, config=strict)
-    assert result.coverage_sufficient is False
-    assert result.alert_eligible_by_score is False
-    assert result.normalized_score == pytest.approx(100.0)
+    result = score(**gaps)
+    assert not result.critical_missing
+    assert result.data_confidence == pytest.approx(75.0)
+    assert result.normalized_score == pytest.approx(75.0)   # 100 minus the 25 missing points
+    assert result.alert_eligible_by_score                    # exactly at the 75 threshold
+    assert not score(config=settings(alert_threshold=80.0), **gaps).alert_eligible_by_score
 
 
-def test_no_data_yields_zero_defined_normalized_score_and_poor_band():
-    contexts = dict(
-        direction=DIRECTION_CE,
-        market_context=StructureContext(
-            regime=None, regime_available=False,
-            range_position=None, range_position_available=False,
-        ),
-        setup_candidate=None,
-        momentum_features=MomentumContext(
-            direction_agreement=None, contributing_indicators=()
-        ),
-        option_confirmation=OptionConfirmationContext(
-            premium_alignment=None, contracts_covered=0
-        ),
-        vwap_context=VwapContext(vwap_offset=None),
-        participation_context=ParticipationContext(
-            oi_alignment=None, volume_alignment=None
-        ),
-        volatility_context=VolatilityContext(
-            expansion_ratio=None, expansion_available=False
-        ),
+def test_low_data_confidence_blocks_eligibility():
+    result = score(
+        config=settings(min_data_confidence=95.0),
+        participation_context=ParticipationContext(None, None),
     )
-    result = score(DIRECTION_CE, contexts=contexts)
-    assert result.raw_score == 0.0
-    assert result.available_weight == 0.0
-    assert result.normalized_score == 0.0
-    assert result.band == BAND_POOR
-    assert result.coverage_percent == 0.0
-    assert result.coverage_sufficient is False
-    assert result.alert_eligible_by_score is False
-    assert set(result.unavailable_components) == {
-        STRUCTURE, SETUP, MOMENTUM, OPTION_PREMIUM, VWAP_LOCATION,
-        PARTICIPATION, VOLATILITY,
-    }
+    assert result.data_confidence == pytest.approx(90.0)
+    assert not result.coverage_sufficient and not result.alert_eligible_by_score
 
 
-def test_conflicting_evidence_scores_zero_for_contradicting_components_only():
-    contexts = full_contexts(DIRECTION_CE)
-    contexts["momentum_features"] = MomentumContext(
-        direction_agreement=0.0,
-        contributing_indicators=("EMA20/EMA50", "RSI"),
-    )
-    contexts["market_context"] = StructureContext(
-        regime="TRENDING_BEARISH", regime_available=True,
-        range_position=None, range_position_available=False,
-    )
-    result = score(DIRECTION_CE, contexts=contexts)
-    assert result.component_scores[MOMENTUM].earned == pytest.approx(0.0)
-    assert result.component_scores[STRUCTURE].earned == pytest.approx(0.0)
-    assert result.component_scores[SETUP].earned > 0
-    assert result.normalized_score < 100.0
-    assert any("contrary" in line for line in result.explanations)
+def test_partial_participation_counts_proportionally_in_confidence():
+    result = score(participation_context=ParticipationContext(1.0, None, None))
+    component = result.component_scores[PARTICIPATION]
+    assert component.available and component.confidence == pytest.approx(1 / 3)
+    assert result.data_confidence == pytest.approx(100.0 - 10.0 * (2 / 3))
 
 
-def test_partial_strength_scoring_is_proportional_not_binary():
-    contexts = full_contexts(DIRECTION_CE)
-    contexts["momentum_features"] = MomentumContext(
-        direction_agreement=0.5,
-        contributing_indicators=("EMA20/EMA50",),
-    )
-    result = score(DIRECTION_CE, contexts=contexts)
-    assert result.component_scores[MOMENTUM].earned == pytest.approx(0.5 * 15.0)
-    assert result.normalized_score == pytest.approx((100.0 - 7.5) / 100.0 * 100.0)
+def test_every_component_stays_within_its_range_for_extreme_strengths():
+    extremes = [
+        dict(breakout_context=BreakoutContext(7.0), momentum_features=MomentumContext(9.0)),
+        dict(breakout_context=BreakoutContext(-3.0), momentum_features=MomentumContext(-1.0),
+             leg_context=LegContext("EXHAUSTED"), mtf_context=MtfContext("COUNTER_REGIME")),
+    ]
+    for override in extremes:
+        result = score(**override)
+        for component in result.component_scores.values():
+            assert 0.0 <= component.earned <= component.maximum + 1e-9
+        assert 0.0 <= result.normalized_score <= 100.0
 
 
-def test_band_boundaries_follow_documented_thresholds():
-    assert band_for(100.0) == BAND_STRONG
-    assert band_for(75.0) == BAND_STRONG
-    assert band_for(74.9) == BAND_MODERATE
-    assert band_for(60.0) == BAND_MODERATE
-    assert band_for(59.9) == BAND_WEAK
-    assert band_for(45.0) == BAND_WEAK
-    assert band_for(44.9) == BAND_POOR
-    assert band_for(0.0) == BAND_POOR
+def test_leg_maturity_penalises_late_entries():
+    values = {m: score(leg_context=LegContext(m)).component_scores[LEG].earned
+              for m in ("FRESH", "DEVELOPING", "MATURE", "EXHAUSTED")}
+    assert values["FRESH"] > values["DEVELOPING"] > values["MATURE"] > values["EXHAUSTED"] == 0.0
 
 
-def test_normalized_score_stays_within_documented_range_for_strength_extremes():
-    weak = score(
-        DIRECTION_CE,
-        momentum_features=MomentumContext(0.0, ()),
-        option_confirmation=OptionConfirmationContext(0.0, 6),
-        participation_context=ParticipationContext(0.0, 0.0),
-        vwap_context=VwapContext(vwap_offset=-1.0),
-        volatility_context=VolatilityContext(2.5, True),
-        market_context=StructureContext(
-            "TRENDING_BEARISH", True, 0.0, True
-        ),
-        setup_candidate=None,
-    )
-    assert 0.0 <= weak.normalized_score <= 100.0
-    assert weak.band == BAND_POOR
-    assert weak.raw_score == pytest.approx(0.0)
+def test_room_component_scales_from_minimum_to_full_credit_and_open_room_is_capped():
+    def earned(**kw):
+        return score(room_context=RoomContext(True, **kw)).component_scores[ROOM].earned
+    assert earned(room_ratio=1.0, min_ratio=1.0, full_credit_ratio=3.0) == pytest.approx(0.0)
+    assert earned(room_ratio=2.0, min_ratio=1.0, full_credit_ratio=3.0) == pytest.approx(7.5)
+    assert earned(room_ratio=6.0, min_ratio=1.0, full_credit_ratio=3.0) == pytest.approx(15.0)
+    assert earned(open_room=True) == pytest.approx(0.85 * 15.0)
 
 
-def test_option_premium_component_requires_minimum_contract_coverage():
-    contexts = full_contexts(DIRECTION_CE)
-    contexts["option_confirmation"] = OptionConfirmationContext(
-        premium_alignment=1.0, contracts_covered=2
-    )
-    result = score(DIRECTION_CE, contexts=contexts)
-    assert OPTION_PREMIUM in result.unavailable_components
-    assert result.component_scores[OPTION_PREMIUM].available is False
+def test_timeframe_alignment_orders_strong_above_counter_regime():
+    order = [score(mtf_context=MtfContext(a)).component_scores[MTF].earned
+             for a in ("STRONG", "PARTIAL", "NEUTRAL", "COUNTER_REGIME")]
+    assert order == sorted(order, reverse=True) and order[-1] > 0.0
+
+
+def test_option_quality_uses_spread_freshness_delta_and_dte():
+    def earned(**kw):
+        params = dict(spread_percent=0.0, quote_age_seconds=0.0, delta_abs=0.5, days_to_expiry=5)
+        params.update(kw)
+        return score(option_context=OptionQualityContext(**params)).component_scores[OPTION].earned
+    assert earned() == pytest.approx(10.0)
+    assert earned(spread_percent=5.0) < earned(spread_percent=1.0) < earned()
+    assert earned(quote_age_seconds=10.0) < earned()
+    assert earned(delta_abs=0.2) < earned()
+    assert earned(days_to_expiry=0) < earned(days_to_expiry=1) < earned()
 
 
 def test_volatility_suitability_bands_are_graded():
-    def vol_score(ratio):
-        return score(
-            DIRECTION_CE,
-            volatility_context=VolatilityContext(ratio, True),
-        ).component_scores[VOLATILITY].earned
+    def strength(ratio):
+        return score(volatility_context=VolatilityContext(ratio, True)).component_scores[VOLATILITY].earned
+    assert strength(2.5) == 0.0 < strength(1.7) < strength(0.5) < strength(1.0) == 5.0
 
-    assert vol_score(1.0) == pytest.approx(5.0)
-    assert vol_score(1.6) == pytest.approx(0.4 * 5.0)
-    assert vol_score(2.2) == pytest.approx(0.0)
-    assert vol_score(0.5) == pytest.approx(0.5 * 5.0)
+
+def test_bands_follow_the_recalibrated_thresholds():
+    assert [band_for(v) for v in (100, 85, 84.9, 75, 74.9, 60, 59.9, 0)] == [
+        "HIGH", "HIGH", "GOOD", "GOOD", "FAIR", "FAIR", "LOW", "LOW",
+    ]
+    assert not hasattr(scoring, "BAND_STRONG") and not hasattr(scoring, "BAND_MODERATE")
+
+
+def test_no_vwap_component_exists():
+    result = score()
+    assert not any("vwap" in name for name in result.component_scores)
+    assert not any("vwap" in line.lower() for line in result.explanations)
+    assert not hasattr(scoring, "VwapContext")
 
 
 def test_weights_are_configurable_without_code_changes():
-    custom = settings(
-        weights=ScoringWeights(
-            structure_regime=30.0, setup_quality=20.0, momentum=10.0,
-            option_premium=15.0, vwap_location=10.0, participation=10.0,
-            volatility_suitability=5.0,
-        )
-    )
-    result = score(DIRECTION_CE, config=custom)
-    assert result.component_scores[STRUCTURE].maximum == 30.0
-    assert result.component_scores[MOMENTUM].maximum == 10.0
-    assert result.raw_score == pytest.approx(100.0)
+    heavy = ScoringWeights(structure=0.0, breakout=15.0, momentum=10.0, leg=25.0,
+                           room=15.0, mtf=10.0, option=10.0, participation=10.0, volatility=5.0)
+    result = score(config=settings(weights=heavy), leg_context=LegContext("MATURE"))
+    assert result.component_scores[LEG].maximum == 25.0
+    assert result.component_scores[LEG].earned == pytest.approx(0.3 * 25.0)
 
 
-def test_correlated_indicator_bundle_counts_once():
-    contexts = full_contexts(DIRECTION_CE)
-    contexts["momentum_features"] = MomentumContext(
-        direction_agreement=0.8,
-        contributing_indicators=("EMA20/EMA50", "RSI"),
-    )
-    result = score(DIRECTION_CE, contexts=contexts)
-    component = result.component_scores[MOMENTUM]
-    assert component.earned == pytest.approx(0.8 * 15.0)
-    assert "counted once" in component.detail
+def test_explanations_state_quality_and_confidence_and_never_claim_probability():
+    text = " ".join(score().explanations).lower()
+    assert "signal quality" in text and "data confidence" in text
+    assert "probability" not in text and "guarantee" not in text
 
 
-def test_score_never_claims_win_probability_and_explains_itself():
-    result = score(DIRECTION_CE)
-    joined = " ".join(result.explanations).lower()
-    assert "probability" not in joined
-    assert "normalized" in joined
-    assert "coverage" in joined
-
-
-# ------------------------------------------------- runtime context assembly
+# ------------------------------------------------------------ context assembly
 @dataclass(frozen=True)
 class Row:
     instrument_key: str
@@ -371,10 +269,6 @@ class Row:
 @dataclass(frozen=True)
 class Chain:
     strikes: tuple
-    pcr: object = None
-    ce_oi_total: float | None = None
-    pe_oi_total: float | None = None
-    coverage: dict = None
 
 
 @dataclass(frozen=True)
@@ -384,115 +278,93 @@ class Snapshot:
     chain: Chain
 
 
-@dataclass(frozen=True)
-class RegimeResultStub:
-    regime: str
-
-
 def feature(name, value, available=True):
-    return FeatureResult(name, value if available else None, available,
-                         "" if available else "fixture-missing")
+    return FeatureResult(name, value if available else None, available, "" if available else "missing")
 
 
-def snapshot_fixture(*, vwap=True, expansion=True):
+def snapshot_fixture(expansion=True):
     price = {
-        "ema20": feature("ema20", 101.0),
-        "ema50": feature("ema50", 100.0),
-        "rsi": feature("rsi", 58.0),
-        "atr": feature("atr", 2.0),
-        "vwap": feature("vwap", 100.5 if vwap else None, vwap),
-        "session_high": feature("session_high", 112.0),
-        "session_low": feature("session_low", 98.0),
-        "session_range": feature("session_range", 14.0),
-        "swing_levels": feature("swing_levels", {"highs": [], "lows": []}),
-        "prior_close": feature("prior_close", 99.0),
+        "ema20": feature("ema20", 101.0), "ema50": feature("ema50", 100.0),
+        "rsi": feature("rsi", 58.0), "atr": feature("atr", 2.0),
     }
-    volatility = {
-        "realized_volatility": feature("realized_volatility", 0.4),
-        "volatility_expansion": feature(
-            "volatility_expansion", 1.1 if expansion else None, expansion
-        ),
-    }
+    volatility = {"volatility_expansion": feature("volatility_expansion", 1.1, expansion)}
     rows = []
     for index in range(3):
         rows.append(Row(f"CE{index}", "CE", 26000.0, 1000.0, 40.0, 500, 120, 60.0, 2.0))
         rows.append(Row(f"PE{index}", "PE", 26000.0, 1200.0, -30.0, 400, 60, 40.0, -1.0))
-    return Snapshot(price=price, volatility=volatility, chain=Chain(tuple(rows)))
+    return Snapshot(price, volatility, Chain(tuple(rows)))
 
 
-def candidate_fixture(direction_word):
-    return StubCandidate(
-        direction=direction_word,
-        setup_type="BREAKOUT_RETEST",
-        reference_level=100.0,
-        entry_trigger=110.0,
-        invalidation_level=95.0,
-        detected_at=dt.datetime(2026, 12, 15, 10, 0, tzinfo=ZONE),
-        expiry=dt.datetime(2026, 12, 15, 10, 45, tzinfo=ZONE),
+def assessment_stub(**kw):
+    base = dict(
+        breakout=SimpleNamespace(available=True, quality=0.8, classification="CLEAN_BREAKOUT_RETEST"),
+        leg=SimpleNamespace(available=True, maturity="DEVELOPING"),
+        room=SimpleNamespace(available=True, room_ratio=2.0, open_room=False),
+        mtf=SimpleNamespace(alignment="PARTIAL"),
     )
+    base.update(kw)
+    return SimpleNamespace(**base)
 
 
-def test_build_scoring_contexts_ce_uses_bullish_candidate_and_ce_side_chain():
-    snapshot = snapshot_fixture()
+def test_build_contexts_reads_the_assessment_and_the_selected_contract():
+    selection = SimpleNamespace(selected=SimpleNamespace(metrics={
+        "spread_percent": 1.5, "quote_age_seconds": 2.0, "delta": -0.45, "days_to_expiry": 3,
+    }))
     contexts = build_scoring_contexts(
-        DIRECTION_CE, snapshot, RegimeResultStub("TRENDING_BULLISH"),
-        [candidate_fixture("BEARISH"), candidate_fixture("BULLISH")],
-        last_close=110.0,
+        DIRECTION_CE, snapshot_fixture(), SimpleNamespace(regime="TRENDING_BULLISH"), [],
+        110.0, assessment=assessment_stub(), selection=selection,
+        strategy_settings=SimpleNamespace(room_min_ratio=1.0, room_full_credit_ratio=3.0),
     )
-    assert contexts["setup_candidate"].setup_type == "BREAKOUT_RETEST"
-    assert contexts["setup_candidate"].direction == "BULLISH"
-    assert contexts["market_context"].regime == "TRENDING_BULLISH"
-    assert contexts["market_context"].range_position_available is True
-    assert 0.0 <= contexts["market_context"].range_position <= 1.0
-    assert contexts["momentum_features"].direction_agreement > 0.5
-    assert contexts["option_confirmation"].contracts_covered == 3
-    assert contexts["option_confirmation"].premium_alignment > 0.5
-    assert contexts["vwap_context"].vwap_offset > 0.0
-    assert contexts["volatility_context"].expansion_available is True
+    assert contexts["breakout_context"].quality == 0.8
+    assert contexts["leg_context"].maturity == "DEVELOPING"
+    assert contexts["room_context"].room_ratio == 2.0 and contexts["room_context"].available
+    assert contexts["mtf_context"].alignment == "PARTIAL"
+    assert contexts["option_context"].delta_abs == pytest.approx(0.45)
+    assert contexts["participation_context"].premium_contracts == 3
     assert contexts["participation_context"].oi_alignment is not None
+    assert contexts["market_context"].regime == "TRENDING_BULLISH"
 
 
-def test_build_scoring_contexts_pe_flips_side_selection_and_offset_orientation():
-    snapshot = snapshot_fixture()
-    contexts_pe = build_scoring_contexts(
-        DIRECTION_PE, snapshot, RegimeResultStub("TRENDING_BEARISH"),
-        [candidate_fixture("BEARISH")], last_close=99.0,
-    )
-    assert contexts_pe["setup_candidate"].direction == "BEARISH"
-    # PE side rows have negative premium change -> low alignment strength.
-    assert contexts_pe["option_confirmation"].premium_alignment < 0.5
-    # Close below VWAP with a bearish orientation still yields a usable offset.
-    assert contexts_pe["vwap_context"].vwap_offset is not None
-
-
-def test_build_scoring_contexts_marks_unavailable_inputs():
-    snapshot = snapshot_fixture(vwap=False, expansion=False)
-    snapshot.price["ema20"] = feature("ema20", None, False)
-    snapshot.price["rsi"] = feature("rsi", None, False)
+def test_build_contexts_without_an_assessment_leaves_critical_groups_unavailable():
     contexts = build_scoring_contexts(
-        DIRECTION_CE, snapshot, RegimeResultStub("INSUFFICIENT_DATA"),
-        [], last_close=None,
+        DIRECTION_CE, snapshot_fixture(), SimpleNamespace(regime="INSUFFICIENT_DATA"), [], None,
     )
     assert contexts["market_context"].regime_available is False
-    assert contexts["market_context"].range_position_available is False
-    assert contexts["momentum_features"].direction_agreement is None  # no indicator available
-    assert contexts["vwap_context"].vwap_offset is None
-    assert contexts["volatility_context"].expansion_available is False
-    assert contexts["setup_candidate"] is None
+    assert contexts["breakout_context"].quality is None
+    assert contexts["leg_context"].maturity is None
+    assert contexts["room_context"].available is False
+    assert contexts["mtf_context"].alignment is None
+    assert contexts["option_context"].spread_percent is None
+    result = score_opportunity(config=settings(), **contexts)
+    assert set(result.critical_missing) == {BREAKOUT, LEG, ROOM, MTF, OPTION}
+    assert not result.alert_eligible_by_score
+
+
+def test_insufficient_higher_timeframes_are_unavailable_not_neutral():
+    contexts = build_scoring_contexts(
+        DIRECTION_CE, snapshot_fixture(), SimpleNamespace(regime="RANGING"), [], 100.0,
+        assessment=assessment_stub(mtf=SimpleNamespace(alignment="INSUFFICIENT_DATA")),
+    )
+    assert contexts["mtf_context"].alignment is None
+
+
+def test_oi_orientation_is_pinned_so_a_change_is_deliberate():
+    """OI change cannot tell writing from buying. The bundle treats put OI falling /
+    call OI rising as bullish (mirrored for puts) and gives it low weight."""
+    snap = snapshot_fixture()
+    ce = build_scoring_contexts(DIRECTION_CE, snap, SimpleNamespace(regime="RANGING"), [], 1.0)
+    pe = build_scoring_contexts(DIRECTION_PE, snap, SimpleNamespace(regime="RANGING"), [], 1.0)
+    # fixture: CE OI +120 total, PE OI -90 total
+    assert ce["participation_context"].oi_alignment > 0.5
+    assert pe["participation_context"].oi_alignment < 0.5
 
 
 def test_scoring_settings_bridge_from_typed_config():
-    class Holder:
-        def __init__(self, value):
-            self.scoring = value
-
-    env = {
-        "UPSTOX_ACCESS_TOKEN": "t", "TELEGRAM_BOT_TOKEN": "t",
-        "TELEGRAM_CHAT_ID": "c",
-    }
+    env = {"UPSTOX_ACCESS_TOKEN": "t", "TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "c"}
     config = load_config(env=env)
-    bridged = scoring_settings_from_config(Holder(config.scoring))
+    bridged = scoring_settings_from_config(config)
     assert bridged.alert_threshold == config.scoring.alert_threshold
-    assert bridged.min_coverage_percent == config.scoring.min_coverage_percent
-    assert bridged.weights.structure_regime == config.scoring.weight_structure
+    assert bridged.min_data_confidence == config.scoring.min_data_confidence
+    assert bridged.weights.leg == config.scoring.weight_leg
     assert bridged.weights.total == pytest.approx(100.0)
+    assert bridged.max_spread_percent == config.options.max_spread_percent

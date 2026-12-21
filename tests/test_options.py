@@ -412,3 +412,63 @@ def test_option_settings_bridge_from_typed_config():
     assert bridged.max_spread_percent == 5.0
     assert bridged.market_open == "09:15" and bridged.market_close == "15:30"
     assert bridged.require_premium_confirmation is False
+
+
+# ------------------------------------------------- quote sanity and executable prices
+def good_contract():
+    return Contract("K", "NIFTY 26000 CE 17 DEC 26", EXPIRY, 26000.0, "CE")
+
+
+def test_executable_sides_are_recorded_entry_on_ask_exit_on_bid():
+    result = evaluate_contract(good_contract(), view(), NOW, settings())
+    assert result.passed
+    assert result.metrics["entry_price_basis"] == "ASK" and result.metrics["exit_price_basis"] == "BID"
+    assert result.metrics["bid"] == 99.0 and result.metrics["ask"] == 101.0
+    assert result.metrics["bid_qty"] == 500 and result.metrics["ask_qty"] == 500
+
+
+def test_an_old_ltp_outside_a_fresh_spread_is_a_caution_not_a_rejection():
+    stale_trade = view(ltp=80.0, bid_price=99.0, ask_price=101.0, age_seconds=1.0, prior_ltp=79.0)
+    result = evaluate_contract(good_contract(), stale_trade, NOW, settings())
+    assert result.passed, result.fail_reasons
+    assert result.metrics["ltp_outside_spread_percent"] > 3.0
+    assert any("older than the displayed market" in c for c in result.cautions)
+
+
+def test_ltp_inside_the_spread_raises_no_mismatch_caution():
+    result = evaluate_contract(good_contract(), view(), NOW, settings())
+    assert result.metrics["ltp_outside_spread_percent"] == 0.0
+    assert not any("older than the displayed market" in c for c in result.cautions)
+
+
+def test_ltp_mismatch_tolerance_is_configurable_and_can_be_disabled():
+    far = view(ltp=96.0, prior_ltp=95.0)  # 3 points under a 99 bid
+    assert any("older" in c for c in evaluate_contract(good_contract(), far, NOW, settings(ltp_mismatch_percent=1.0)).cautions)
+    assert not any("older" in c for c in evaluate_contract(good_contract(), far, NOW, settings(ltp_mismatch_percent=0.0)).cautions)
+
+
+def test_a_stale_feed_is_still_rejected_whatever_the_ltp():
+    result = evaluate_contract(good_contract(), view(age_seconds=45.0), NOW, settings())
+    assert not result.passed and any("stale quote" in r for r in result.fail_reasons)
+
+
+def test_a_crossed_market_is_rejected_and_missing_bid_ask_is_explicit():
+    crossed = evaluate_contract(good_contract(), view(bid_price=102.0, ask_price=101.0), NOW, settings())
+    assert not crossed.passed and any("crossed market" in r for r in crossed.fail_reasons)
+    no_book = evaluate_contract(good_contract(), view(bid_price=None, ask_price=None), NOW, settings())
+    assert not no_book.passed and any("bid/ask unavailable" in r for r in no_book.fail_reasons)
+    assert "entry_price_basis" in no_book.metrics  # the limitation is explicit, not silent
+
+
+def test_gamma_is_reported_only_when_the_greeks_are_reliable():
+    reliable = view(greeks={"delta": 0.5, "gamma": 0.004, "theta": -3.0, "vega": 10.0, "rho": 0.1})
+    assert evaluate_contract(good_contract(), reliable, NOW, settings()).metrics["gamma"] == 0.004
+    zeros = view(greeks={"delta": 0.0, "gamma": 0.0, "theta": 0.0, "vega": 0.0, "rho": 0.0})
+    assert "gamma" not in evaluate_contract(good_contract(), zeros, NOW, settings()).metrics
+    assert "gamma" not in evaluate_contract(good_contract(), view(), NOW, settings()).metrics
+
+
+def test_spread_percentage_and_days_to_expiry_are_stored_in_the_metrics():
+    result = evaluate_contract(good_contract(), view(bid_price=98.0, ask_price=102.0), NOW, settings())
+    assert result.metrics["spread_percent"] == pytest.approx(4.0)
+    assert result.metrics["days_to_expiry"] == 3 and result.metrics["quote_age_seconds"] == 2.0

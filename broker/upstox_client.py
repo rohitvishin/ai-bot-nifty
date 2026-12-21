@@ -8,6 +8,7 @@ api-documentation):
 - GET /v2/instruments/search      instrument search with filters and paging
 - GET /v2/option/contract         option contracts for an underlying/expiry
 - GET /v3/market-quote/ltp        last-traded-price quotes
+- GET /v3/historical-candle/...   previous-session and intraday index candles
 
 Behaviour rules implemented here:
 - Access tokens are used in the Authorization header only; they never appear
@@ -25,6 +26,7 @@ from __future__ import annotations
 import re
 import time
 import typing
+from urllib.parse import quote
 
 import requests
 
@@ -56,6 +58,16 @@ class UpstoxApiError(Exception):
         super().__init__(
             f"Upstox API failure (status={status_code}, code={error_code}): {message}"
         )
+
+
+def _candle_rows(data: typing.Any) -> list[list]:
+    """Validate a candle payload: {"candles": [[ts, o, h, l, c, volume, oi], ...]}."""
+    rows = data.get("candles") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or any(
+        not isinstance(row, list) or len(row) < 5 for row in rows
+    ):
+        raise UpstoxApiError(200, None, "candle payload was malformed")
+    return typing.cast(list[list], rows)
 
 
 def _extract_error(body: typing.Any) -> tuple[typing.Optional[str], str]:
@@ -269,6 +281,34 @@ class UpstoxClient:
         if not isinstance(data, dict):
             raise UpstoxApiError(200, None, "LTP quote payload was malformed")
         return data
+
+    def get_historical_candles(
+        self,
+        instrument_key: str,
+        interval_minutes: int,
+        to_date: str,
+        from_date: str,
+    ) -> list[list]:
+        """Completed-session candles (v3 historical API), newest first.
+
+        Dates are YYYY-MM-DD, `to_date` inclusive. For intervals up to 15
+        minutes Upstox allows at most one month per request.
+        """
+        path = (
+            f"/historical-candle/{quote(instrument_key, safe='')}"
+            f"/minutes/{int(interval_minutes)}/{to_date}/{from_date}"
+        )
+        return _candle_rows(self._request(path, None, version="v3"))
+
+    def get_intraday_candles(
+        self, instrument_key: str, interval_minutes: int
+    ) -> list[list]:
+        """Candles for the current trading day (v3 intraday API), newest first."""
+        path = (
+            f"/historical-candle/intraday/{quote(instrument_key, safe='')}"
+            f"/minutes/{int(interval_minutes)}"
+        )
+        return _candle_rows(self._request(path, None, version="v3"))
 
     def authorize_market_data_feed(self) -> str:
         """Return a single-use authorized WebSocket URL for the v3 feed."""

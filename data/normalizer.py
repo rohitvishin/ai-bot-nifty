@@ -44,7 +44,6 @@ class Quote:
     ltq: int | None = None
     exchange_ts_ms: int | None = None
     iep: float | None = None
-    vwap: float | None = None
     atp: float | None = None
     volume_today: int | None = None
     oi: float | None = None
@@ -92,8 +91,6 @@ def _ltpc_fields(ltpc: typing.Any) -> dict[str, typing.Any]:
     }
     if ltpc.HasField("iep"):
         fields["iep"] = float(ltpc.iep.value)
-    if ltpc.HasField("ctsVwap"):
-        fields["vwap"] = float(ltpc.ctsVwap.value)
     return fields
 
 

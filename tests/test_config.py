@@ -320,30 +320,28 @@ def test_setup_defaults_overrides_and_validation():
 def test_scoring_defaults_overrides_and_validation():
     config = load_config(env=dict(VALID_ENV))
     scoring = config.scoring
-    assert scoring.weight_structure == 25.0
-    assert scoring.weight_setup == 20.0
-    assert scoring.weight_momentum == 15.0
-    assert scoring.weight_option_premium == 15.0
-    assert scoring.weight_vwap == 10.0
-    assert scoring.weight_participation == 10.0
-    assert scoring.weight_volatility == 5.0
+    assert (scoring.weight_structure, scoring.weight_breakout, scoring.weight_momentum,
+            scoring.weight_leg, scoring.weight_room, scoring.weight_mtf,
+            scoring.weight_option, scoring.weight_participation,
+            scoring.weight_volatility) == (10.0, 15.0, 10.0, 15.0, 15.0, 10.0, 10.0, 10.0, 5.0)
+    assert not hasattr(scoring, "weight_vwap")
     assert scoring.alert_threshold == 75.0
-    assert scoring.min_coverage_percent == 70.0
+    assert scoring.min_data_confidence == 70.0
     assert scoring.min_option_contracts == 5
     assert config.startup_summary()["score_alert_threshold"] == 75.0
 
     env = dict(VALID_ENV)
     env.update(
         {
-            "SCORE_WEIGHT_STRUCTURE": "30.0",
-            "SCORE_WEIGHT_MOMENTUM": "10.0",
+            "SCORE_V2_WEIGHT_STRUCTURE": "20.0",   # +10 ...
+            "SCORE_V2_WEIGHT_MTF": "0.0",          # ... offset by -10: total stays 100
             "SCORE_ALERT_THRESHOLD": "60.0",
             "SCORE_MIN_OPTION_CONTRACTS": "8",
         }
     )
     config = load_config(env=env)
-    assert config.scoring.weight_structure == 30.0
-    assert config.scoring.weight_momentum == 10.0
+    assert config.scoring.weight_structure == 20.0
+    assert config.scoring.weight_mtf == 0.0
     assert config.scoring.alert_threshold == 60.0
     assert config.scoring.min_option_contracts == 8
 
@@ -353,8 +351,8 @@ def test_scoring_defaults_overrides_and_validation():
         load_config(env=bad)
 
     bad_weight = dict(VALID_ENV)
-    bad_weight["SCORE_WEIGHT_STRUCTURE"] = "-1.0"
-    with pytest.raises(ConfigError, match="SCORE_WEIGHT_STRUCTURE"):
+    bad_weight["SCORE_V2_WEIGHT_STRUCTURE"] = "-1.0"
+    with pytest.raises(ConfigError, match="SCORE_V2_WEIGHT_STRUCTURE"):
         load_config(env=bad_weight)
 
 
@@ -549,3 +547,35 @@ def test_feed_pause_window_defaults_off_and_accepts_overnight_window():
 def test_feed_pause_window_validation(overrides, message):
     with pytest.raises(ConfigError, match=message):
         load_config(env=dict(VALID_ENV, **overrides))
+
+
+def test_score_weights_must_total_100():
+    env = dict(VALID_ENV, SCORE_V2_WEIGHT_STRUCTURE="20.0")
+    with pytest.raises(ConfigError, match="must total 100"):
+        load_config(env=env)
+
+
+def test_obsolete_scoring_variables_are_ignored_and_reported():
+    env = dict(VALID_ENV, SCORE_WEIGHT_VWAP="10.0", SCORE_WEIGHT_STRUCTURE="25.0",
+               SCORE_MIN_COVERAGE_PERCENT="70")
+    config = load_config(env=env)
+    assert config.scoring.weight_structure == 10.0          # the old value is NOT applied
+    assert set(config.obsolete_keys) == {
+        "SCORE_WEIGHT_VWAP", "SCORE_WEIGHT_STRUCTURE", "SCORE_MIN_COVERAGE_PERCENT"}
+    assert config.startup_summary()["scoring_version"] == "2.0"
+    assert load_config(env=dict(VALID_ENV)).obsolete_keys == ()
+
+
+def test_strategy_defaults_overrides_and_validation():
+    strategy = load_config(env=dict(VALID_ENV)).strategy
+    assert (strategy.room_min_ratio, strategy.room_target_fraction, strategy.room_buffer_atr) == (1.0, 0.6, 0.25)
+    assert (strategy.leg_developing_atr, strategy.leg_mature_atr, strategy.leg_exhausted_atr) == (2.0, 4.0, 6.0)
+    assert strategy.mtf_min_candles == 55 and strategy.mtf_allow_counter_continuation is False
+    assert strategy.seed_enabled is True and strategy.seed_lookback_days == 10
+    tuned = load_config(env=dict(VALID_ENV, ROOM_MIN_RATIO="1.5", MTF_ALLOW_COUNTER_CONTINUATION="true",
+                                 HISTORY_SEED_ENABLED="false")).strategy
+    assert tuned.room_min_ratio == 1.5 and tuned.mtf_allow_counter_continuation and not tuned.seed_enabled
+    for bad in ({"LEG_MATURE_ATR": "1.0"}, {"LEG_EXHAUSTED_ATR": "3.0"}, {"MTF_MIN_CANDLES": "20"},
+                {"ROOM_FULL_CREDIT_RATIO": "1.2", "ROOM_MIN_RATIO": "2.0"}):
+        with pytest.raises(ConfigError):
+            load_config(env=dict(VALID_ENV, **bad))

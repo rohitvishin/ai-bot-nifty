@@ -21,6 +21,13 @@ try:  # python-dotenv is a declared dependency; the guard keeps import-time cras
 except ImportError:  # pragma: no cover - only hit in broken environments
     load_dotenv = None  # type: ignore[assignment]
 
+# Scoring v1 variables. They are ignored (their meaning changed with scoring
+# v2); the startup summary lists any that are still set so they get removed.
+OBSOLETE_ENV_KEYS: tuple[str, ...] = (
+    "SCORE_WEIGHT_STRUCTURE", "SCORE_WEIGHT_SETUP", "SCORE_WEIGHT_MOMENTUM",
+    "SCORE_WEIGHT_OPTION_PREMIUM", "SCORE_WEIGHT_VWAP", "SCORE_WEIGHT_PARTICIPATION",
+    "SCORE_WEIGHT_VOLATILITY", "SCORE_MIN_COVERAGE_PERCENT",
+)
 REQUIRED_ENV_KEYS: tuple[str, ...] = (
     "UPSTOX_ACCESS_TOKEN",
     "TELEGRAM_BOT_TOKEN",
@@ -141,20 +148,52 @@ class OptionsConfig:
     min_abs_delta: float
     max_abs_delta: float
     require_premium_confirmation: bool
+    ltp_mismatch_percent: float
 
 
 @dataclass(frozen=True)
 class ScoringConfig:
+    """Scoring v2: points out of 100 per evidence group; no renormalisation."""
+
     weight_structure: float
-    weight_setup: float
+    weight_breakout: float
     weight_momentum: float
-    weight_option_premium: float
-    weight_vwap: float
+    weight_leg: float
+    weight_room: float
+    weight_mtf: float
+    weight_option: float
     weight_participation: float
     weight_volatility: float
     alert_threshold: float
-    min_coverage_percent: float
+    min_data_confidence: float
     min_option_contracts: int
+
+
+@dataclass(frozen=True)
+class StrategyConfig:
+    """Structure, room, leg-maturity, timeframe and breakout-quality thresholds."""
+
+    swing_neighbors: int
+    lookback_sessions: int
+    level_cluster_atr: float
+    min_level_score: float
+    opening_range_minutes: int
+    room_min_ratio: float
+    room_target_fraction: float
+    room_buffer_atr: float
+    room_full_credit_ratio: float
+    leg_developing_atr: float
+    leg_mature_atr: float
+    leg_exhausted_atr: float
+    ema_stretch_atr: float
+    mtf_min_candles: int
+    mtf_max_age_candles: int
+    mtf_allow_counter_continuation: bool
+    breakout_weak_body_atr: float
+    breakout_late_seconds: float
+    breakout_late_extension_atr: float
+    seed_enabled: bool
+    seed_lookback_days: int
 
 
 @dataclass(frozen=True)
@@ -210,6 +249,7 @@ class AppConfig:
     regime: RegimeConfig
     setup: SetupConfig
     scoring: ScoringConfig
+    strategy: StrategyConfig
     options: OptionsConfig
     risk: RiskConfig
     store: StoreConfig
@@ -220,6 +260,7 @@ class AppConfig:
     log_level: str
     log_dir: str
     diagnostics_enabled: bool
+    obsolete_keys: tuple[str, ...] = ()
 
 
     def startup_summary(self) -> dict[str, typing.Any]:
@@ -244,7 +285,12 @@ class AppConfig:
             "setup_lookback_candles": self.setup.lookback_candles,
             "setup_expiry_minutes": self.setup.expiry_minutes,
             "score_alert_threshold": self.scoring.alert_threshold,
-            "score_min_coverage_percent": self.scoring.min_coverage_percent,
+            "scoring_version": "2.0",
+            "strategy_room_min_ratio": self.strategy.room_min_ratio,
+            "strategy_mtf_allow_counter_continuation": self.strategy.mtf_allow_counter_continuation,
+            "history_seed_enabled": self.strategy.seed_enabled,
+            "obsolete_scoring_keys_ignored": list(self.obsolete_keys),
+            "score_min_data_confidence": self.scoring.min_data_confidence,
             "option_strike_offsets": list(self.options.strike_offsets),
             "option_max_spread_percent": self.options.max_spread_percent,
             "risk_min_reward_risk": self.risk.min_reward_risk,
@@ -506,7 +552,7 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
             f"MARKET_CLOSE (got {last_entry_time})."
         )
 
-    return AppConfig(
+    config = AppConfig(
         upstox=UpstoxConfig(
             access_token=(env.get("UPSTOX_ACCESS_TOKEN") or "").strip(),
         ),
@@ -627,44 +673,67 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
         ),
         scoring=ScoringConfig(
             weight_structure=_env_float(
-                env, "SCORE_WEIGHT_STRUCTURE", default=25.0,
-                minimum=0.0, maximum=100.0,
+                env, "SCORE_V2_WEIGHT_STRUCTURE", default=10.0, minimum=0.0, maximum=100.0,
             ),
-            weight_setup=_env_float(
-                env, "SCORE_WEIGHT_SETUP", default=20.0,
-                minimum=0.0, maximum=100.0,
+            weight_breakout=_env_float(
+                env, "SCORE_V2_WEIGHT_BREAKOUT", default=15.0, minimum=0.0, maximum=100.0,
             ),
             weight_momentum=_env_float(
-                env, "SCORE_WEIGHT_MOMENTUM", default=15.0,
-                minimum=0.0, maximum=100.0,
+                env, "SCORE_V2_WEIGHT_MOMENTUM", default=10.0, minimum=0.0, maximum=100.0,
             ),
-            weight_option_premium=_env_float(
-                env, "SCORE_WEIGHT_OPTION_PREMIUM", default=15.0,
-                minimum=0.0, maximum=100.0,
+            weight_leg=_env_float(
+                env, "SCORE_V2_WEIGHT_LEG", default=15.0, minimum=0.0, maximum=100.0,
             ),
-            weight_vwap=_env_float(
-                env, "SCORE_WEIGHT_VWAP", default=10.0,
-                minimum=0.0, maximum=100.0,
+            weight_room=_env_float(
+                env, "SCORE_V2_WEIGHT_ROOM", default=15.0, minimum=0.0, maximum=100.0,
+            ),
+            weight_mtf=_env_float(
+                env, "SCORE_V2_WEIGHT_MTF", default=10.0, minimum=0.0, maximum=100.0,
+            ),
+            weight_option=_env_float(
+                env, "SCORE_V2_WEIGHT_OPTION", default=10.0, minimum=0.0, maximum=100.0,
             ),
             weight_participation=_env_float(
-                env, "SCORE_WEIGHT_PARTICIPATION", default=10.0,
+                env, "SCORE_V2_WEIGHT_PARTICIPATION", default=10.0,
                 minimum=0.0, maximum=100.0,
             ),
             weight_volatility=_env_float(
-                env, "SCORE_WEIGHT_VOLATILITY", default=5.0,
-                minimum=0.0, maximum=100.0,
+                env, "SCORE_V2_WEIGHT_VOLATILITY", default=5.0, minimum=0.0, maximum=100.0,
             ),
             alert_threshold=_env_float(
-                env, "SCORE_ALERT_THRESHOLD", default=75.0,
-                minimum=0.0, maximum=100.0,
+                env, "SCORE_ALERT_THRESHOLD", default=75.0, minimum=0.0, maximum=100.0,
             ),
-            min_coverage_percent=_env_float(
-                env, "SCORE_MIN_COVERAGE_PERCENT", default=70.0,
-                minimum=0.0, maximum=100.0,
+            min_data_confidence=_env_float(
+                env, "SCORE_MIN_DATA_CONFIDENCE", default=70.0, minimum=0.0, maximum=100.0,
             ),
             min_option_contracts=_env_int(
                 env, "SCORE_MIN_OPTION_CONTRACTS", default=5, minimum=1, maximum=50
             ),
+        ),
+        strategy=StrategyConfig(
+            swing_neighbors=_env_int(env, "STRUCT_SWING_NEIGHBORS", default=2, minimum=1, maximum=5),
+            lookback_sessions=_env_int(env, "STRUCT_LOOKBACK_SESSIONS", default=3, minimum=1, maximum=10),
+            level_cluster_atr=_env_float(env, "STRUCT_CLUSTER_ATR", default=0.5, minimum=0.05, maximum=5.0),
+            min_level_score=_env_float(env, "STRUCT_MIN_LEVEL_SCORE", default=2.0, minimum=0.5, maximum=20.0),
+            opening_range_minutes=_env_int(env, "STRUCT_OPENING_RANGE_MINUTES", default=15, minimum=5, maximum=60),
+            room_min_ratio=_env_float(env, "ROOM_MIN_RATIO", default=1.0, minimum=0.0, maximum=10.0),
+            room_target_fraction=_env_float(env, "ROOM_TARGET_FRACTION", default=0.6, minimum=0.0, maximum=1.5),
+            room_buffer_atr=_env_float(env, "ROOM_BUFFER_ATR", default=0.25, minimum=0.0, maximum=3.0),
+            room_full_credit_ratio=_env_float(env, "ROOM_FULL_CREDIT_RATIO", default=3.0, minimum=1.1, maximum=20.0),
+            leg_developing_atr=_env_float(env, "LEG_DEVELOPING_ATR", default=2.0, minimum=0.1, maximum=50.0),
+            leg_mature_atr=_env_float(env, "LEG_MATURE_ATR", default=4.0, minimum=0.2, maximum=50.0),
+            leg_exhausted_atr=_env_float(env, "LEG_EXHAUSTED_ATR", default=6.0, minimum=0.3, maximum=50.0),
+            ema_stretch_atr=_env_float(env, "LEG_EMA_STRETCH_ATR", default=2.5, minimum=0.2, maximum=20.0),
+            mtf_min_candles=_env_int(env, "MTF_MIN_CANDLES", default=55, minimum=51, maximum=500),
+            mtf_max_age_candles=_env_int(env, "MTF_MAX_AGE_CANDLES", default=3, minimum=1, maximum=20),
+            mtf_allow_counter_continuation=_env_str(
+                env, "MTF_ALLOW_COUNTER_CONTINUATION", "false"
+            ).lower() in {"1", "true", "yes"},
+            breakout_weak_body_atr=_env_float(env, "BREAKOUT_WEAK_BODY_ATR", default=0.35, minimum=0.0, maximum=5.0),
+            breakout_late_seconds=_env_float(env, "BREAKOUT_LATE_SECONDS", default=900.0, minimum=30.0, maximum=7200.0),
+            breakout_late_extension_atr=_env_float(env, "BREAKOUT_LATE_EXTENSION_ATR", default=1.5, minimum=0.2, maximum=20.0),
+            seed_enabled=_env_str(env, "HISTORY_SEED_ENABLED", "true").lower() in {"1", "true", "yes"},
+            seed_lookback_days=_env_int(env, "HISTORY_SEED_LOOKBACK_DAYS", default=10, minimum=3, maximum=28),
         ),
         options=OptionsConfig(
             strike_offsets=strike_offsets,
@@ -699,6 +768,9 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
             require_premium_confirmation=_env_str(
                 env, "OPTION_REQUIRE_PREMIUM_CONFIRMATION", "false"
             ).lower() in {"1", "true", "yes"},
+            ltp_mismatch_percent=_env_float(
+                env, "OPTION_LTP_MISMATCH_PERCENT", default=3.0, minimum=0.0, maximum=50.0,
+            ),
         ),
         risk=RiskConfig(
             last_entry_time=last_entry_time,
@@ -776,4 +848,27 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
         diagnostics_enabled=_env_str(env, "DIAGNOSTIC_MESSAGES_ENABLED", "false")
         .lower()
         in {"1", "true", "yes"},
+        obsolete_keys=tuple(k for k in OBSOLETE_ENV_KEYS if (env.get(k) or "").strip()),
     )
+    weights = config.scoring
+    total = (
+        weights.weight_structure + weights.weight_breakout + weights.weight_momentum
+        + weights.weight_leg + weights.weight_room + weights.weight_mtf
+        + weights.weight_option + weights.weight_participation + weights.weight_volatility
+    )
+    if abs(total - 100.0) > 0.01:
+        raise ConfigError(
+            f"The SCORE_V2_WEIGHT_* values must total 100 (got {total:g}): the opportunity "
+            "score is points out of 100 and is never renormalised."
+        )
+    if not (
+        config.strategy.leg_developing_atr
+        < config.strategy.leg_mature_atr
+        < config.strategy.leg_exhausted_atr
+    ):
+        raise ConfigError(
+            "LEG_DEVELOPING_ATR < LEG_MATURE_ATR < LEG_EXHAUSTED_ATR must hold."
+        )
+    if config.strategy.room_full_credit_ratio <= config.strategy.room_min_ratio:
+        raise ConfigError("ROOM_FULL_CREDIT_RATIO must exceed ROOM_MIN_RATIO.")
+    return config

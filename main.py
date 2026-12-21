@@ -31,6 +31,7 @@ from broker.upstox_client import (
 from config import AppConfig, ConfigError, load_config
 from data.candle_builder import CandleBuilder
 from data.collector import MarketDataCollector
+from data.history import fetch_seed_candles
 from data.data_quality import DataQualityMonitor, InstrumentInputs, data_gate
 from features import build_feature_snapshot, summarize_snapshot
 from intelligence.market_regime import (
@@ -40,6 +41,9 @@ from intelligence.market_regime import (
 )
 from intelligence.directional_engine import DirectionalSetupEngine
 from intelligence.setup_schema import setup_thresholds_from_config
+from intelligence.mtf_context import HigherTimeframeSeeds
+from intelligence.strategy_assessment import assess_candidate, build_market_context
+from intelligence.strategy_settings import strategy_settings_from_config
 from intelligence.opportunity_scoring import (
     build_scoring_contexts,
     score_opportunity,
@@ -83,6 +87,7 @@ from notifications.message_formatter import (
 )
 from notifications.telegram_bot import TelegramClient
 from risk.risk_manager import RiskInputs, decide, risk_settings_from_config
+from signals.opportunity_context import build_opportunity_context
 from signals.opportunity_monitor import OpportunityMonitor, monitor_settings_from_config
 from signals.signal_manager import SqliteSignalState
 
@@ -467,11 +472,16 @@ def report_opportunity(
             f"alert for {signal_id} failed message validation: {exc}",
         )
         return False
+    context_values, excursion_seed = build_opportunity_context(
+        decision, candidate, score, selection, spot
+    )
     draft = OpportunityDraft(
         market_regime=regime.regime,
         score_breakdown={
             "normalized_score": round(score.normalized_score, 2),
             "coverage_percent": round(score.coverage_percent, 2),
+            "signal_quality": round(score.normalized_score, 2),
+            "data_confidence": round(score.coverage_percent, 2),
             "version": score.scoring_version,
             "components": {
                 name: [round(c.earned, 2), round(c.maximum, 2), bool(c.available)]
@@ -482,6 +492,8 @@ def report_opportunity(
         alert_text=text,
         # Analysis only; evaluated here so skipped signals cost nothing.
         entry_metrics=entry_metrics() if entry_metrics is not None else None,
+        context=context_values,
+        excursion_seed=excursion_seed,
     )
     outcome, outcome_id = signal_state.record_signal_outcome(decision, draft)
     if outcome is RecordOutcome.ACTIVE_OPPORTUNITY_EXISTS:
@@ -640,6 +652,14 @@ def run(config: AppConfig) -> int:
                 if collector is not None else None
             ),
             outcome_context=outcome_context,
+            underlying_key=universe.underlying_index.instrument_key,
+            quote_lookup=lambda key: (
+                collector.quote(key) if collector is not None else None
+            ),
+            age_lookup=lambda key: (
+                collector.quote_age_seconds(key) if collector is not None else None
+            ),
+            candles_provider=lambda: builders[metrics_index_key].candles("1m"),
         )
         # Restart recovery: close opportunities left ACTIVE from earlier dates
         # or past the cutoff (needs no feed), then resume the rest.
@@ -730,6 +750,45 @@ def run(config: AppConfig) -> int:
         )
         index_key = universe.underlying_index.instrument_key
         option_keys = universe.monitoring_instrument_keys
+        strategy_settings = strategy_settings_from_config(config)
+        session_open_time = dt.time.fromisoformat(config.trading.market_open)
+        seeds = HigherTimeframeSeeds()
+        seeded_on: dt.date | None = None
+
+        def seed_higher_timeframes(now: dt.datetime) -> None:
+            """Fetch previous-session and today's completed 5m/15m candles."""
+            for interval in (5, 15):
+                try:
+                    result = fetch_seed_candles(
+                        rest, index_key, interval, now, config.trading.timezone,
+                        config.trading.market_open, config.trading.market_close,
+                        config.strategy.seed_lookback_days,
+                    )
+                except (UpstoxAuthError, UpstoxRateLimitError):
+                    raise
+                except Exception as exc:  # seeding must never stop the engine
+                    logger.exception("Higher-timeframe seeding raised unexpectedly")
+                    seeds.status[f"{interval}m"] = f"seeding error: {type(exc).__name__}"
+                    continue
+                if result.ok:
+                    seeds.seed(
+                        result.timeframe, result.candles, result.detail,
+                        result.session_closes,
+                    )
+                    logger.info("Seeded %s: %s", result.timeframe, result.detail)
+                else:
+                    seeds.status[result.timeframe] = result.detail
+                    logger.error(
+                        "Higher-timeframe seeding failed (%s): %s. The %s context "
+                        "stays INSUFFICIENT_DATA until enough live candles exist.",
+                        result.timeframe, result.detail, result.timeframe,
+                    )
+
+        if config.strategy.seed_enabled:
+            seed_higher_timeframes(exchange_clock())
+            seeded_on = exchange_clock().date()
+        else:
+            logger.warning("Higher-timeframe seeding is disabled (HISTORY_SEED_ENABLED).")
         prior_option_quotes: dict[str, object] = {}
         last_prior_capture: dt.datetime | None = None
         regime_thresholds = thresholds_from_config(config)
@@ -742,6 +801,8 @@ def run(config: AppConfig) -> int:
         last_candidate_ids: tuple[str, ...] = ()
         scoring_settings = scoring_settings_from_config(config)
         last_score_summary: tuple[str, ...] = ()
+        last_review_state: tuple | None = None
+        last_review_at: dt.datetime | None = None
         option_settings = option_settings_from_config(config)
         last_selection_summary: tuple[str, ...] = ()
         risk_settings = risk_settings_from_config(config)
@@ -802,6 +863,12 @@ def run(config: AppConfig) -> int:
                     startup_notice_sent = True
             for target in builders.values():
                 target.complete_as_of(exchange_now)
+            if config.strategy.seed_enabled and seeded_on != exchange_now.date():
+                try:
+                    seed_higher_timeframes(exchange_now)
+                except (UpstoxAuthError, UpstoxRateLimitError):
+                    logger.exception("Daily higher-timeframe re-seed failed")
+                seeded_on = exchange_now.date()
             monitor.sweep(
                 exchange_now,
                 feed_connected=collector.connection_state() == "CONNECTED",
@@ -925,6 +992,28 @@ def run(config: AppConfig) -> int:
                 for summary in selection_summaries:
                     logger.info("Contract selection %s", summary)
                 last_selection_summary = tuple(selection_summaries)
+            atr_result = snapshot.price["atr"]
+            atr_value = float(atr_result.value) if atr_result.available else None
+            ema20_result = snapshot.price["ema20"]
+            ema20_value = float(ema20_result.value) if ema20_result.available else None
+            today_1m = [c for c in completed_closes_series if c.start.date() == exchange_now.date()]
+            market_context = build_market_context(
+                seeds, candles_5m, index_builder.candles("15m"), today_1m,
+                atr_value, exchange_now, strategy_settings, config.trading.market_open,
+            )
+            assessments_by_type: dict[str, object] = {}
+            for candidate in candidates:
+                option_type = "CE" if candidate.direction == "BULLISH" else "PE"
+                if option_type in assessments_by_type:
+                    continue
+                try:
+                    assessments_by_type[option_type] = assess_candidate(
+                        option_type, candidate, market_context, last_close, atr_value,
+                        ema20_value, today_1m, None, exchange_now, session_open_time,
+                        strategy_settings,
+                    )
+                except Exception:
+                    logger.exception("Strategy assessment failed for %s", candidate.candidate_id)
             score_summaries: list[str] = []
             scores_by_type: dict[str, object] = {}
             for scoring_direction in ("CE", "PE"):
@@ -936,13 +1025,17 @@ def run(config: AppConfig) -> int:
                         regime,
                         candidates,
                         last_close,
+                        assessment=assessments_by_type.get(scoring_direction),
+                        selection=selections_by_type.get(scoring_direction),
+                        strategy_settings=strategy_settings,
                     ),
                 )
                 scores_by_type[scoring_direction] = score
                 score_summaries.append(
                     f"{score.direction}:{score.normalized_score:.1f}/{score.band}"
-                    f"/cov{score.coverage_percent:.0f}%"
+                    f"/conf{score.coverage_percent:.0f}%"
                     f"/elig{'Y' if score.alert_eligible_by_score else 'N'}"
+                    + (f"/missing={','.join(score.critical_missing)}" if score.critical_missing else "")
                 )
             if tuple(score_summaries) != last_score_summary:
                 for direction_summary in score_summaries:
@@ -1000,6 +1093,7 @@ def run(config: AppConfig) -> int:
                     scores=scores_by_type,
                     selections=selections_by_type,
                     active_expiry=universe.expiry,
+                    assessments=assessments_by_type,
                 ),
                 signal_state,
                 risk_settings,
@@ -1016,6 +1110,40 @@ def run(config: AppConfig) -> int:
                     list(decision.wait_reasons[:3]),
                 )
                 last_decision_summary = decision_summary
+            review_lines = []
+            for review_type, review in assessments_by_type.items():
+                review_score = scores_by_type.get(review_type)
+                review_selection = selections_by_type.get(review_type)
+                metrics = getattr(getattr(review_selection, "selected", None), "metrics", None) or {}
+                review_lines.append(
+                    f"{review.log_line()} regime={regime.regime} "
+                    + (
+                        f"quality={review_score.normalized_score:.1f}({review_score.band}) "
+                        f"confidence={review_score.coverage_percent:.0f}% "
+                        f"eligible_by_score={review_score.alert_eligible_by_score} "
+                        if review_score is not None else ""
+                    )
+                    + f"option_spread={metrics.get('spread_percent')} "
+                    f"quote_age={metrics.get('quote_age_seconds')} decision={decision.state}"
+                    + (
+                        f" required_move={decision.plan.required_underlying_move:.1f}"
+                        f"({decision.plan.required_move_basis})"
+                        if decision.plan is not None
+                        and decision.plan.required_underlying_move is not None
+                        and decision.option_type == review_type else ""
+                    )
+                )
+            # Values tick constantly, so review lines are throttled: logged when the
+            # decision state changes and otherwise at most every 30 seconds.
+            review_state = (decision.state, tuple(sorted(assessments_by_type)))
+            if review_lines and (
+                review_state != last_review_state
+                or last_review_at is None
+                or (exchange_now - last_review_at).total_seconds() >= 30.0
+            ):
+                for line in review_lines:
+                    logger.info("Candidate review %s", line)
+                last_review_state, last_review_at = review_state, exchange_now
             if decision.actionable:
                 report_opportunity(
                     decision=decision,
@@ -1037,7 +1165,7 @@ def run(config: AppConfig) -> int:
             logger.info(
                 "Pipeline health: gate=%s index_state=%s candles_1m=%d "
                 "forming=%s gaps=%d blocked_instruments=%d frames=%s "
-                "ema20=%s rsi=%s vwap=%s pcr=%s regime=%s candidates=%d "
+                "ema20=%s rsi=%s pcr=%s regime=%s candidates=%d "
                 "scores=[%s] chain_premium_coverage=%s",
                 allowed,
                 results[index_key].state.value,
@@ -1048,7 +1176,6 @@ def run(config: AppConfig) -> int:
                 collector.health_snapshot()["stats"]["frames"],
                 "yes" if snapshot.price["ema20"].available else "no",
                 "yes" if snapshot.price["rsi"].available else "no",
-                "yes" if snapshot.price["vwap"].available else "no",
                 "yes" if snapshot.chain.pcr.available else "no",
                 regime.regime,
                 len(candidates),

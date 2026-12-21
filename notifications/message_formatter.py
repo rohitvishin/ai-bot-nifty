@@ -31,12 +31,14 @@ SETUP_LABELS = {
 }
 
 COMPONENT_LABELS = {
-    "market_structure_regime": "Structure",
-    "setup_quality": "Setup",
+    "market_structure_regime": "Regime",
+    "breakout_retest_quality": "Breakout",
     "momentum": "Momentum",
-    "option_premium_confirmation": "Premium",
-    "vwap_price_location": "VWAP",
-    "participation_volume_oi": "Participation",
+    "leg_maturity": "Leg",
+    "remaining_room": "Room",
+    "timeframe_alignment": "Timeframes",
+    "option_contract_quality": "Option",
+    "participation_oi_volume": "Participation",
     "volatility_suitability": "Volatility",
 }
 
@@ -139,6 +141,39 @@ class AlertView:
     cautions: tuple[str, ...]
     trades_today: int
     max_daily_trades: int
+    data_confidence: float | None = None
+    leg_text: str | None = None
+    room_text: str | None = None
+    mtf_text: str | None = None
+    alert_expiry: dt.datetime | None = None
+    entry_ask: float | None = None
+
+
+def _strategy_texts(assessment: typing.Any) -> tuple[str | None, str | None, str | None]:
+    """Compact leg / room / timeframe lines from a StrategyAssessment."""
+    if assessment is None:
+        return None, None, None
+    leg, room, mtf = assessment.leg, assessment.room, assessment.mtf
+    leg_text = None
+    if leg.available:
+        leg_text = (
+            f"{leg.maturity} ({leg.leg_move_atr:.1f} ATR, {leg.leg_move_points:.0f} pts"
+            + (f", {leg.pace.lower()}" if leg.pace else "") + ")"
+        )
+    room_text = None
+    if room.available:
+        if room.open_room:
+            room_text = "open (no meaningful level ahead)"
+        else:
+            room_text = (
+                f"{room.room_points:.0f} pts to {room.level_price:,.0f} "
+                f"(ratio {room.room_ratio:.1f}x the stop distance)"
+            )
+    mtf_text = (
+        f"5m {mtf.tf5.trend.title()}, 15m {mtf.tf15.trend.title()} "
+        f"({mtf.alignment.replace('_', ' ').lower()}, {mtf.setup_class.lower()})"
+    )
+    return leg_text, room_text, mtf_text
 
 
 def build_alert_view(
@@ -174,6 +209,7 @@ def build_alert_view(
         if line not in cautions:
             cautions.append(line)
     evidence = list(getattr(candidate, "evidence", ()) or ())
+    leg_text, room_text, mtf_text = _strategy_texts(getattr(decision, "assessment", None))
     return AlertView(
         signal_id=signal_id,
         decided_at=decision.decided_at,
@@ -206,6 +242,12 @@ def build_alert_view(
         cautions=tuple(cautions),
         trades_today=trades_after,
         max_daily_trades=decision.max_daily_trades,
+        data_confidence=float(score.coverage_percent),
+        leg_text=leg_text,
+        room_text=room_text,
+        mtf_text=mtf_text,
+        alert_expiry=getattr(candidate, "expiry", None),
+        entry_ask=getattr(plan, "entry_reference_ask", None),
     )
 
 
@@ -229,17 +271,29 @@ def format_alert(view: AlertView) -> str:
         f"Time: {format_timestamp(view.decided_at)}",
         f"Regime: {_text(view.regime, 'regime')}",
         f"Setup: {setup}",
-        f"Opportunity score: {_num(view.score, 'score', 0, positive=False)}/100 "
+        f"Signal quality: {_num(view.score, 'score', 0, positive=False)}/100 "
         f"({_text(view.band, 'band')})",
-        f"Score coverage: {_num(view.coverage_percent, 'coverage', 0, positive=False)}%",
+        f"Data confidence: {_num(view.coverage_percent, 'coverage', 0, positive=False)}%",
         "Score parts: " + ", ".join(view.component_summary)
         if view.component_summary else "Score parts: unavailable",
+    ]
+    if view.leg_text:
+        lines.append(f"Leg: {view.leg_text}")
+    if view.room_text:
+        lines.append(f"Room: {view.room_text}")
+    if view.mtf_text:
+        lines.append(f"Timeframes: {view.mtf_text}")
+    lines += [
         "",
         f"NIFTY Spot: {_num(view.spot, 'spot')}",
         f"Contract: {_text(view.trading_symbol, 'contract')}",
         f"Expiry: {view.expiry.isoformat()}  Strike: {_num(view.strike, 'strike', 0)}",
         f"Option LTP: {_num(view.ltp, 'option LTP')}",
         f"Bid / Ask: {bid_ask}",
+        *(
+            [f"Entry reference (ask): {_num(view.entry_ask, 'entry reference')}"]
+            if view.entry_ask else []
+        ),
         "",
         f"Entry zone: {_num(view.entry_zone_low, 'entry zone low')} - "
         f"{_num(view.entry_zone_high, 'entry zone high')}",
@@ -267,6 +321,10 @@ def format_alert(view: AlertView) -> str:
         "Risk checks: PASSED",
         f"Daily trade count: {int(view.trades_today)}/{int(view.max_daily_trades)}",
         "",
+        *(
+            [f"Alert valid until: {view.alert_expiry:%H:%M} (setup expiry)"]
+            if view.alert_expiry is not None else []
+        ),
         "Manual execution only.",
         "Verify live price and liquidity before placing an order.",
         "This is a signal, not an order or a fill.",
@@ -282,8 +340,17 @@ class OutcomeView:
     trading_symbol: str
     entry_reference: float
     level: float  # target price or stop-loss price
-    observed_premium: float
+    observed_premium: float | None
     outcome_at: dt.datetime
+    price_basis: str = "LTP"  # BID, LTP, LTP_FALLBACK or UNAVAILABLE
+    exit_reason: str | None = None
+    rule_detail: str | None = None  # text of an underlying exit rule that fired
+
+
+_UNDERLYING_EXITS = {
+    "UNDERLYING_INVALIDATION": "Underlying invalidation level traded",
+    "UNDERLYING_CANDLE_CLOSE": "Completed 1m candle closed back through the broken level",
+}
 
 
 def format_outcome(view: OutcomeView) -> str:
@@ -293,6 +360,25 @@ def format_outcome(view: OutcomeView) -> str:
         title, level_label, ending = "STOP-LOSS HIT", "Stop-Loss", "loss"
     else:
         raise PlaceholderError(f"no outcome message for status {view.status!r}")
+    if view.exit_reason in _UNDERLYING_EXITS:
+        level_line = (
+            f"Exit rule: {_UNDERLYING_EXITS[view.exit_reason]}"
+            + (f" ({_clip(view.rule_detail)})" if view.rule_detail else "")
+        )
+    else:
+        level_line = f"{level_label}: {_num(view.level, level_label.lower())}"
+    if view.observed_premium is None:
+        if view.exit_reason not in _UNDERLYING_EXITS:
+            raise PlaceholderError("observed premium is missing")
+        premium_line = "Observed Premium: unavailable (no fresh option quote at the exit)"
+    else:
+        basis_label = {"BID": "BID", "LTP_FALLBACK": "LTP, no bid available"}.get(
+            view.price_basis, "LTP"
+        )
+        premium_line = (
+            f"Observed Premium: {_num(view.observed_premium, 'observed premium')} "
+            f"({basis_label})"
+        )
     lines = [
         "NIFTY OPPORTUNITY UPDATE",
         "",
@@ -301,8 +387,8 @@ def format_outcome(view: OutcomeView) -> str:
         f"Contract: {_text(view.trading_symbol, 'contract')}",
         "",
         f"Entry Reference: {_num(view.entry_reference, 'entry reference')}",
-        f"{level_label}: {_num(view.level, level_label.lower())}",
-        f"Observed Premium: {_num(view.observed_premium, 'observed premium')} (LTP)",
+        level_line,
+        premium_line,
         "",
         f"Time: {format_timestamp(view.outcome_at)}",
         "",

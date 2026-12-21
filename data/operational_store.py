@@ -39,7 +39,7 @@ import sqlite3
 import threading
 import typing
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 ALLOWED_TABLES = frozenset(
     {
@@ -50,6 +50,8 @@ ALLOWED_TABLES = frozenset(
         "data_quality_events",
         "opportunities",  # Phase 11: Telegram-reported opportunity tracking
         "opportunity_metrics",  # entry-quality instrumentation (analysis only)
+        "opportunity_context",  # strategy context, exit rules and option quality
+        "opportunity_excursions",  # MAE/MFE of underlying and premium
         "sqlite_sequence",  # SQLite's own AUTOINCREMENT bookkeeping
     }
 )
@@ -68,6 +70,7 @@ TERMINAL_OPPORTUNITY_STATUSES = frozenset(
     }
 )
 MESSAGE_TEXT_LIMIT = 4096
+DIAGNOSTICS_LIMIT = 4000
 SCORE_BREAKDOWN_LIMIT = 3000
 
 ALLOWED_DETAIL_KEYS = frozenset(
@@ -304,8 +307,87 @@ _SCHEMA_V4 = (
     )
     """,
 )
+_SCHEMA_V5 = (
+    # Additive migration: existing rows and ids are untouched, new columns are
+    # NULL for older opportunities. The alert terms stay immutable.
+    "ALTER TABLE opportunities ADD COLUMN exit_reason TEXT",
+    "ALTER TABLE opportunities ADD COLUMN exit_price_basis TEXT",
+    "ALTER TABLE opportunities ADD COLUMN scoring_version TEXT",
+    """
+    CREATE TABLE opportunity_context (
+        opportunity_id TEXT PRIMARY KEY
+            REFERENCES opportunities (opportunity_id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        scoring_version TEXT,
+        signal_quality REAL,
+        data_confidence REAL,
+        entry_spot REAL,
+        entry_atr REAL,
+        exit_invalidation_level REAL,
+        exit_reference_level REAL,
+        breakout_at TEXT,
+        previous_close REAL,
+        previous_high REAL,
+        previous_low REAL,
+        open_price REAL,
+        gap_points REAL,
+        gap_percent REAL,
+        opening_range_high REAL,
+        opening_range_low REAL,
+        higher_timeframe_regime TEXT,
+        mtf_alignment TEXT,
+        setup_class TEXT,
+        leg_maturity TEXT,
+        leg_pace TEXT,
+        leg_duration_minutes REAL,
+        leg_candle_count INTEGER,
+        exhaustion_flag INTEGER,
+        room_points REAL,
+        room_ratio REAL,
+        room_level_price REAL,
+        room_open INTEGER,
+        required_underlying_move REAL,
+        required_move_basis TEXT,
+        breakout_class TEXT,
+        breakout_body_atr REAL,
+        days_to_expiry INTEGER,
+        option_bid REAL,
+        option_ask REAL,
+        option_spread_percent REAL,
+        option_quote_age_seconds REAL,
+        option_bid_qty INTEGER,
+        option_ask_qty INTEGER,
+        option_volume INTEGER,
+        option_oi REAL,
+        option_delta REAL,
+        option_gamma REAL,
+        option_iv REAL,
+        new_structure_formed INTEGER,
+        diagnostics_json TEXT
+    )
+    """,
+    """
+    CREATE TABLE opportunity_excursions (
+        opportunity_id TEXT PRIMARY KEY
+            REFERENCES opportunities (opportunity_id) ON DELETE CASCADE,
+        updated_at TEXT NOT NULL,
+        entry_underlying REAL,
+        entry_premium REAL,
+        premium_basis TEXT,
+        underlying_mfe REAL,
+        underlying_mfe_at TEXT,
+        underlying_mae REAL,
+        underlying_mae_at TEXT,
+        premium_mfe REAL,
+        premium_mfe_at TEXT,
+        premium_mae REAL,
+        premium_mae_at TEXT,
+        observations INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+)
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
-    1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4,
+    1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4, 5: _SCHEMA_V5,
 }
 # Columns callers may supply. Re-entry context and bookkeeping columns are
 # computed by the store itself and cannot be passed in.
@@ -324,6 +406,33 @@ OUTCOME_METRIC_COLUMNS = frozenset({
 })
 _METRIC_TEXT_COLUMNS = frozenset({
     "leg_start_time", "leg_direction", "five_minute_market_regime",
+    "scoring_version", "breakout_at", "higher_timeframe_regime", "mtf_alignment",
+    "setup_class", "leg_maturity", "leg_pace", "required_move_basis",
+    "breakout_class", "diagnostics_json", "premium_basis",
+    "underlying_mfe_at", "underlying_mae_at", "premium_mfe_at", "premium_mae_at",
+    "updated_at",
+})
+
+# Strategy context stored with each opportunity (analysis and exit rules).
+CONTEXT_COLUMNS = frozenset({
+    "scoring_version", "signal_quality", "data_confidence", "entry_spot",
+    "entry_atr", "exit_invalidation_level", "exit_reference_level", "breakout_at",
+    "previous_close", "previous_high", "previous_low", "open_price", "gap_points",
+    "gap_percent", "opening_range_high", "opening_range_low",
+    "higher_timeframe_regime", "mtf_alignment", "setup_class", "leg_maturity",
+    "leg_pace", "leg_duration_minutes", "leg_candle_count", "exhaustion_flag",
+    "room_points", "room_ratio", "room_level_price", "room_open",
+    "required_underlying_move", "required_move_basis", "breakout_class",
+    "breakout_body_atr", "days_to_expiry", "option_bid", "option_ask",
+    "option_spread_percent", "option_quote_age_seconds", "option_bid_qty",
+    "option_ask_qty", "option_volume", "option_oi", "option_delta",
+    "option_gamma", "option_iv", "diagnostics_json",
+})
+EXCURSION_COLUMNS = frozenset({
+    "entry_underlying", "entry_premium", "premium_basis",
+    "underlying_mfe", "underlying_mfe_at", "underlying_mae", "underlying_mae_at",
+    "premium_mfe", "premium_mfe_at", "premium_mae", "premium_mae_at",
+    "observations",
 })
 
 
@@ -341,6 +450,11 @@ def validate_metrics(
             raise StoreError(f"unknown metrics column {key!r}")
         if value is None:
             clean[key] = None
+        elif key == "diagnostics_json":
+            if not isinstance(value, str):
+                raise StoreError(f"metric {key!r} must be text")
+            # A JSON blob is stored whole or not at all: truncation would corrupt it.
+            clean[key] = redact(value) if len(value) <= DIAGNOSTICS_LIMIT else None
         elif key in _METRIC_TEXT_COLUMNS:
             if not isinstance(value, str):
                 raise StoreError(f"metric {key!r} must be text")
@@ -410,6 +524,10 @@ class OpportunityDraft:
     # Analysis-only entry-quality values (see ENTRY_METRIC_COLUMNS); None or
     # missing keys are stored as NULL. They never affect the signal itself.
     entry_metrics: typing.Mapping[str, typing.Any] | None = None
+    # Strategy context, exit rules and option-quote facts (see CONTEXT_COLUMNS)
+    # and the initial MAE/MFE baseline (see EXCURSION_COLUMNS).
+    context: typing.Mapping[str, typing.Any] | None = None
+    excursion_seed: typing.Mapping[str, typing.Any] | None = None
 
 
 def _validate_details(details: typing.Mapping[str, typing.Any] | None) -> str:
@@ -617,6 +735,10 @@ class OperationalStore:
             entry_metrics = validate_metrics(
                 opportunity.entry_metrics, ENTRY_METRIC_COLUMNS
             )
+            context_values = validate_metrics(opportunity.context, CONTEXT_COLUMNS)
+            excursion_values = validate_metrics(
+                opportunity.excursion_seed, EXCURSION_COLUMNS
+            )
         try:
             with self._tx() as conn:
                 if conn.execute(
@@ -677,8 +799,8 @@ class OperationalStore:
                         "trading_date, direction, trading_symbol, instrument_key, "
                         "strike, expiry, entry_reference, target_price, "
                         "stop_loss_price, opportunity_score, score_breakdown_json, "
-                        "market_regime, setup_type, status) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE')",
+                        "market_regime, setup_type, status, scoring_version) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE',?)",
                         (
                             signal_id, created_at, trading_date,
                             f"BUY_{plan.option_type}",
@@ -691,6 +813,7 @@ class OperationalStore:
                             breakdown_json,
                             clean_text(opportunity.market_regime),
                             clean_text(decision.setup_type or "UNKNOWN"),
+                            clean_text(str(summary.get("scoring_version") or ""), 20) or None,
                         ),
                     )
                     conn.execute(
@@ -702,6 +825,10 @@ class OperationalStore:
                     self._insert_entry_metrics(
                         conn, signal_id, trading_date, created_at,
                         f"BUY_{plan.option_type}", entry_metrics,
+                    )
+                    self._insert_context(
+                        conn, signal_id, trading_date, created_at, context_values,
+                        excursion_values,
                     )
         except sqlite3.IntegrityError as exc:
             # Only a lost race on the unique signal key is a duplicate. Any
@@ -1047,6 +1174,87 @@ class OperationalStore:
             (opportunity_id, stamp, *values.values()),
         )
 
+    @staticmethod
+    def _insert_context(
+        conn: sqlite3.Connection,
+        opportunity_id: str,
+        trading_date: str,
+        created_at: str,
+        context: typing.Mapping[str, typing.Any],
+        excursion: typing.Mapping[str, typing.Any],
+    ) -> None:
+        """Context and excursion baseline, inside the recording transaction.
+
+        `new_structure_formed` is derived here: 1 when this setup's breakout
+        candle closed after the previous opportunity of the day was alerted
+        (a genuinely new structure), 0 when it belongs to the structure the
+        previous alert already used, NULL when there is no previous
+        opportunity or the breakout time is unknown.
+        """
+        values = dict(context)
+        previous = conn.execute(
+            "SELECT signal_timestamp FROM opportunities "
+            "WHERE trading_date = ? AND opportunity_id != ? AND signal_timestamp <= ? "
+            "ORDER BY signal_timestamp DESC, opportunity_id DESC LIMIT 1",
+            (trading_date, opportunity_id, created_at),
+        ).fetchone()
+        formed = None
+        if previous is not None and values.get("breakout_at"):
+            try:
+                formed = int(
+                    dt.datetime.fromisoformat(values["breakout_at"])
+                    > dt.datetime.fromisoformat(previous["signal_timestamp"])
+                )
+            except ValueError:
+                formed = None
+        values["new_structure_formed"] = formed
+        columns = ["opportunity_id", "created_at", *values]
+        conn.execute(
+            f"INSERT INTO opportunity_context ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            (opportunity_id, created_at, *values.values()),
+        )
+        seed = {"updated_at": created_at, "observations": 0, **excursion}
+        columns = ["opportunity_id", *seed]
+        conn.execute(
+            f"INSERT INTO opportunity_excursions ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            (opportunity_id, *seed.values()),
+        )
+
+    def get_opportunity_context(self, opportunity_id: str) -> dict[str, typing.Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM opportunity_context WHERE opportunity_id = ?",
+                (opportunity_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_excursions(self, opportunity_id: str) -> dict[str, typing.Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM opportunity_excursions WHERE opportunity_id = ?",
+                (opportunity_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def update_excursions(
+        self, opportunity_id: str, updated_at: dt.datetime,
+        values: typing.Mapping[str, typing.Any],
+    ) -> bool:
+        """Persist the running MAE/MFE for an opportunity (idempotent overwrite)."""
+        clean = validate_metrics(values, EXCURSION_COLUMNS)
+        if not clean:
+            return False
+        assignments = ", ".join(f"{name} = ?" for name in clean)
+        with self._tx() as conn:
+            cursor = conn.execute(
+                f"UPDATE opportunity_excursions SET updated_at = ?, {assignments} "
+                "WHERE opportunity_id = ?",
+                (updated_at.isoformat(), *clean.values(), opportunity_id),
+            )
+            return cursor.rowcount == 1
+
     def finalize_opportunity(
         self,
         opportunity_id: str,
@@ -1056,6 +1264,9 @@ class OperationalStore:
         detail: str,
         outcome_message: str | None = None,
         outcome_metrics: typing.Mapping[str, typing.Any] | None = None,
+        exit_reason: str | None = None,
+        exit_price_basis: str | None = None,
+        excursions: typing.Mapping[str, typing.Any] | None = None,
     ) -> bool:
         """Move an ACTIVE opportunity to a terminal status exactly once.
 
@@ -1076,12 +1287,16 @@ class OperationalStore:
         with self._tx() as conn:
             cursor = conn.execute(
                 "UPDATE opportunities SET status = ?, outcome_at = ?, "
-                "observed_premium = ?, outcome_detail = ? "
+                "observed_premium = ?, outcome_detail = ?, exit_reason = ?, "
+                "exit_price_basis = ? "
                 "WHERE opportunity_id = ? AND status = 'ACTIVE'",
                 (
                     status, stamp,
                     None if observed_premium is None else float(observed_premium),
-                    clean_text(detail), opportunity_id,
+                    clean_text(detail),
+                    clean_text(exit_reason, 40) if exit_reason else None,
+                    clean_text(exit_price_basis, 40) if exit_price_basis else None,
+                    opportunity_id,
                 ),
             )
             if cursor.rowcount != 1:
@@ -1110,6 +1325,14 @@ class OperationalStore:
                 )
             if metrics is not None:
                 self._upsert_outcome_metrics(conn, opportunity_id, stamp, metrics)
+            if excursions:
+                clean = validate_metrics(excursions, EXCURSION_COLUMNS)
+                assignments = ", ".join(f"{name} = ?" for name in clean)
+                conn.execute(
+                    f"UPDATE opportunity_excursions SET updated_at = ?, {assignments} "
+                    "WHERE opportunity_id = ?",
+                    (stamp, *clean.values(), opportunity_id),
+                )
             return True
 
     # ------------------------------------------------- data-quality events

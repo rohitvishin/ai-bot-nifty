@@ -18,7 +18,7 @@ a new signal is skipped (log `SIGNAL_SKIPPED_ACTIVE_OPPORTUNITY`, with the activ
 signal id) until the active one reaches a terminal status (TARGET_HIT,
 STOP_LOSS_HIT, CLOSED_BY_TIME or MANUAL_REVIEW). The check reads SQLite and runs
 inside the recording transaction, so it survives restarts and cannot be raced.
-Entry-quality instrumentation (analysis only, schema v4): each opportunity gets
+Entry-quality instrumentation (analysis only, since schema v4): each opportunity gets
 one `opportunity_metrics` row with its market leg, EMA20/ATR distances, breakout
 extension, re-entry context and, at the outcome, duration, NIFTY price and
 whether the breakout level was reclaimed. Nothing in it affects a signal; values
@@ -31,9 +31,34 @@ the data-quality gate, pure feature functions with availability metadata,
 the deterministic market-regime classifier with hysteresis, the directional
 setup engine with explicit triggers/invalidation/expiry, and the explainable
 CE/PE opportunity-scoring engine with proportional components, documented
-normalization, coverage gating and configurable weights/bands/thresholds.
+configurable weights/bands/thresholds (scoring v2, below).
 Option-contract selection, risk decisioning and Telegram remain future
 phases.
+
+## Strategy context and scoring v2
+
+Before an opportunity is eligible, `intelligence/strategy_assessment.py` measures:
+market structure and remaining room (`market_structure.py`: swing, previous-session,
+opening-range and session levels merged into zones), leg maturity
+(`leg_maturity.py`: FRESH / DEVELOPING / MATURE / EXHAUSTED, never a single
+threshold), 5m/15m alignment (`mtf_context.py`, seeded from Upstox history at start)
+and breakout quality (`breakout_quality.py`). Hard rejections: exhausted leg with
+evidence, reclaimed breakout level, counter-regime breakout continuation, room below
+the minimum, and room too short for the option target. Missing critical inputs
+(structure, higher timeframes, breakout, leg, room, option) make an opportunity
+ineligible; they are never treated as neutral.
+
+Scoring v2 is points out of 100 with no renormalisation (VWAP removed: the spot
+feed has no traded volume). Signal quality and data confidence are separate numbers.
+Bands: HIGH >= 85, GOOD >= 75, FAIR >= 60, LOW. Scores from v1 are distinguishable by
+`opportunities.scoring_version` (NULL for v1 rows).
+
+Exit rules (alert and tracker share them): the first of target premium, stop premium,
+underlying invalidation trading, or a completed 1m candle closing back through the
+broken level ends the opportunity; `exit_reason` and `exit_price_basis` (option BID,
+or an explicit LTP fallback) are stored. MAE/MFE of the underlying and the premium
+are stored in `opportunity_excursions`; strategy context and option-quote facts in
+`opportunity_context` (schema v5, additive migration; a `.bak-v4` copy is taken).
 
 ## Non-negotiable rules (summary)
 
@@ -272,15 +297,17 @@ scoring -> contract selection -> risk gates -> signal -> Telegram.
 | SETUP_REJECTION_BUFFER_POINTS | no | 5.0 | Pierce depth for a failed-break candle |
 | SETUP_CONFIRM_CANDLES | no | 1 | Confirming completed candles after the break |
 | SETUP_MIN_OI_CONTRACTS | no | 5 | OI-change contracts per side for reliable evidence |
-| SCORE_WEIGHT_STRUCTURE | no | 25.0 | Structure/regime evidence-group weight |
-| SCORE_WEIGHT_SETUP | no | 20.0 | Setup-quality evidence-group weight |
-| SCORE_WEIGHT_MOMENTUM | no | 15.0 | Momentum evidence-group weight |
-| SCORE_WEIGHT_OPTION_PREMIUM | no | 15.0 | Premium-confirmation evidence-group weight |
-| SCORE_WEIGHT_VWAP | no | 10.0 | VWAP/price-location evidence-group weight |
-| SCORE_WEIGHT_PARTICIPATION | no | 10.0 | Participation evidence-group weight |
-| SCORE_WEIGHT_VOLATILITY | no | 5.0 | Volatility-suitability evidence-group weight |
-| SCORE_ALERT_THRESHOLD | no | 75.0 | Normalized score qualifying for alert checks |
-| SCORE_MIN_COVERAGE_PERCENT | no | 70.0 | Minimum available evidence share |
+| SCORE_V2_WEIGHT_STRUCTURE / _BREAKOUT / _MOMENTUM / _LEG / _ROOM / _MTF / _OPTION / _PARTICIPATION / _VOLATILITY | no | 10 / 15 / 10 / 15 / 15 / 10 / 10 / 10 / 5 | Scoring v2 points per evidence group; must total 100 |
+| SCORE_ALERT_THRESHOLD | no | 75.0 | Minimum signal quality (0-100) for alert eligibility |
+| SCORE_MIN_DATA_CONFIDENCE | no | 70.0 | Minimum data confidence (available evidence share) |
+| STRUCT_SWING_NEIGHBORS / STRUCT_LOOKBACK_SESSIONS | no | 2 / 3 | Fractal swing width; 15m sessions of swings used |
+| STRUCT_CLUSTER_ATR / STRUCT_MIN_LEVEL_SCORE / STRUCT_OPENING_RANGE_MINUTES | no | 0.5 / 2.0 / 15 | Level zone width (x ATR), meaningful-zone score, opening range length |
+| ROOM_MIN_RATIO / ROOM_TARGET_FRACTION / ROOM_BUFFER_ATR / ROOM_FULL_CREDIT_RATIO | no | 1.0 / 0.6 / 0.25 / 3.0 | Remaining-room gates and score scale |
+| LEG_DEVELOPING_ATR / LEG_MATURE_ATR / LEG_EXHAUSTED_ATR / LEG_EMA_STRETCH_ATR | no | 2 / 4 / 6 / 2.5 | Leg maturity thresholds (ATR) |
+| MTF_MIN_CANDLES / MTF_MAX_AGE_CANDLES / MTF_ALLOW_COUNTER_CONTINUATION | no | 55 / 3 / false | 5m/15m readiness and counter-regime policy |
+| BREAKOUT_WEAK_BODY_ATR / BREAKOUT_LATE_SECONDS / BREAKOUT_LATE_EXTENSION_ATR | no | 0.35 / 900 / 1.5 | Breakout quality thresholds |
+| HISTORY_SEED_ENABLED / HISTORY_SEED_LOOKBACK_DAYS | no | true / 10 | Seed 5m/15m candles from Upstox history at start |
+| OPTION_LTP_MISMATCH_PERCENT | no | 3.0 | LTP this far outside bid/ask raises a caution (not a rejection) |
 | SCORE_MIN_OPTION_CONTRACTS | no | 5 | Premium-change contracts per direction side |
 | OPTION_STRIKE_OFFSETS | no | 0,1 | ATM-relative strike offsets (positive = OTM) |
 | OPTION_MAX_SPREAD_PERCENT | no | 5.0 | Maximum bid-ask spread as percent of mid |

@@ -225,7 +225,7 @@ def test_score_below_threshold_or_coverage_waits_not_vetoes():
     assert "does not reach the alert threshold" in joined(low)
     thin = run(scores={"CE": Score(coverage_percent=20.0, coverage_sufficient=False,
                                    alert_eligible_by_score=False)})
-    assert thin.state == STATE_WAIT and "coverage 20% is below the minimum" in joined(thin)
+    assert thin.state == STATE_WAIT and "data confidence 20% is below the minimum" in joined(thin)
     missing = run(scores={})
     assert missing.state == STATE_WAIT
 

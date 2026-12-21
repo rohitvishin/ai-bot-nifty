@@ -47,8 +47,8 @@ def draft_for(bundle) -> OpportunityDraft:
         bundle.score, bundle.assessment, bundle.spot, 1))
     return OpportunityDraft(
         "TRENDING_BULLISH",
-        {"normalized_score": 88.9, "coverage_percent": 90.0, "version": "1.0",
-         "components": {"momentum": [12.0, 15.0, True]}, "unavailable": ["vwap_price_location"]},
+        {"normalized_score": 81.0, "coverage_percent": 90.0, "version": "2.0",
+         "components": {"momentum": [8.0, 10.0, True]}, "unavailable": ["participation_oi_volume"]},
         text,
     )
 
@@ -79,10 +79,10 @@ def test_reported_opportunity_is_saved_active_with_all_required_fields(bundle, s
     assert row["entry_reference"] == 100.0
     assert row["target_price"] == pytest.approx(120.0)
     assert row["stop_loss_price"] == pytest.approx(90.0)
-    assert row["opportunity_score"] == 88.9 and row["market_regime"] == "TRENDING_BULLISH"
+    assert row["opportunity_score"] == 81.0 and row["market_regime"] == "TRENDING_BULLISH"
     assert row["setup_type"] == "BREAKOUT_RETEST"
     assert row["signal_timestamp"].startswith("2026-12-14T10:30:05")
-    assert '"momentum":[12.0,15.0,true]' in row["score_breakdown_json"]
+    assert '"momentum":[8.0,10.0,true]' in row["score_breakdown_json"]
     assert row["outcome_at"] is None and row["observed_premium"] is None
     # The Telegram alert row is created in the same transaction.
     notification = store.get_notification(f"alert:{signal_id}")
@@ -262,7 +262,7 @@ def test_v1_database_migrates_to_current_with_backup_and_preserved_rows(tmp_path
     raw.commit()  # data may still live only in the WAL while this stays open
 
     migrated = OperationalStore(path)
-    assert migrated.schema_version() == 4
+    assert migrated.schema_version() == 5
     assert "opportunities" in migrated.table_names()
     old = migrated.get_notification("tg-old")
     assert old["status"] == "DELIVERED" and old["message_text"] is None
@@ -587,7 +587,7 @@ def test_report_opportunity_records_signal_opportunity_and_alert_together(bundle
     assert recorded is True
     signal_id = signal_id_for(bundle.decision.idempotency_key)
     row = store.get_opportunity(signal_id)
-    assert row["status"] == "ACTIVE" and '"unavailable":["vwap_price_location"]' in row["score_breakdown_json"]
+    assert row["status"] == "ACTIVE" and '"unavailable":["participation_oi_volume"]' in row["score_breakdown_json"]
     assert "Daily trade count: 1/2" in store.get_notification(f"alert:{signal_id}")["message_text"]
     assert monitor.active_instrument_keys() == {KEY}
     # Reprocessing the same decision records nothing new.

@@ -214,3 +214,58 @@ def test_authorize_market_data_feed_rejects_missing_uri():
     client, _ = make_client(lambda method, url, params: (200, {"data": {}}))
     with pytest.raises(UpstoxApiError, match="authorized_redirect_uri"):
         client.authorize_market_data_feed()
+
+
+# ------------------------------------------------------------- candle history
+CANDLE_BODY = {"status": "success", "data": {"candles": [
+    ["2026-12-18T15:25:00+05:30", 100.0, 101.0, 99.0, 100.5, 0, 0],
+    ["2026-12-18T15:10:00+05:30", 99.0, 100.0, 98.5, 100.0, 0, 0],
+]}}
+
+
+def test_historical_candles_use_the_v3_path_with_an_encoded_instrument_key():
+    seen = {}
+
+    def responder(method, url, params):
+        seen["url"] = url
+        return 200, CANDLE_BODY
+
+    client, _ = make_client(responder)
+    rows = client.get_historical_candles("NSE_INDEX|Nifty 50", 15, "2026-12-20", "2026-12-11")
+    assert seen["url"] == (
+        "https://api.upstox.com/v3/historical-candle/NSE_INDEX%7CNifty%2050"
+        "/minutes/15/2026-12-20/2026-12-11"
+    )
+    assert len(rows) == 2 and rows[0][4] == 100.5
+
+
+def test_intraday_candles_use_the_v3_intraday_path():
+    seen = {}
+
+    def responder(method, url, params):
+        seen["url"] = url
+        return 200, CANDLE_BODY
+
+    client, _ = make_client(responder)
+    client.get_intraday_candles("NSE_INDEX|Nifty 50", 5)
+    assert seen["url"] == (
+        "https://api.upstox.com/v3/historical-candle/intraday/NSE_INDEX%7CNifty%2050/minutes/5"
+    )
+
+
+@pytest.mark.parametrize("body", [
+    {"status": "success", "data": {}},
+    {"status": "success", "data": {"candles": "nope"}},
+    {"status": "success", "data": {"candles": [[1, 2]]}},
+])
+def test_malformed_candle_payloads_raise_a_typed_error(body):
+    client, _ = make_client(lambda method, url, params: (200, body))
+    with pytest.raises(UpstoxApiError, match="malformed"):
+        client.get_historical_candles("NSE_INDEX|Nifty 50", 5, "2026-12-20", "2026-12-11")
+
+
+def test_candle_requests_fail_fast_on_an_expired_token():
+    body = {"status": "error", "errors": [{"errorCode": "UDAPI100050", "message": "Invalid token"}]}
+    client, _ = make_client(lambda method, url, params: (401, body))
+    with pytest.raises(UpstoxAuthError):
+        client.get_intraday_candles("NSE_INDEX|Nifty 50", 5)

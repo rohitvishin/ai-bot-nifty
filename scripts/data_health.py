@@ -24,6 +24,7 @@ from broker.upstox_client import UpstoxClient
 from config import ConfigError, load_config
 from data.candle_builder import CandleBuilder
 from data.collector import MarketDataCollector
+from data.history import fetch_seed_candles
 from data.data_quality import DataQualityMonitor, InstrumentInputs, data_gate
 from features import build_feature_snapshot, summarize_snapshot
 from intelligence.market_regime import (
@@ -33,6 +34,9 @@ from intelligence.market_regime import (
 )
 from intelligence.directional_engine import DirectionalSetupEngine
 from intelligence.setup_schema import setup_thresholds_from_config
+from intelligence.mtf_context import HigherTimeframeSeeds
+from intelligence.strategy_assessment import assess_candidate, build_market_context
+from intelligence.strategy_settings import strategy_settings_from_config
 from intelligence.opportunity_scoring import (
     build_scoring_contexts,
     score_opportunity,
@@ -300,6 +304,50 @@ def main() -> int:
     for reason in setup_engine.last_reasons[:4]:
         print(f"  - {reason}")
 
+    strategy_settings = strategy_settings_from_config(config)
+    seeds = HigherTimeframeSeeds()
+    for interval in (5, 15):
+        seed = fetch_seed_candles(
+            rest, index_key, interval, exchange_now, config.trading.timezone,
+            config.trading.market_open, config.trading.market_close,
+            config.strategy.seed_lookback_days,
+        )
+        if seed.ok:
+            seeds.seed(seed.timeframe, seed.candles, seed.detail, seed.session_closes)
+        print(f"history seed {seed.timeframe}: ok={seed.ok} {seed.detail}")
+    atr_feature = snapshot.price["atr"]
+    atr_value = float(atr_feature.value) if atr_feature.available else None
+    ema20_feature = snapshot.price["ema20"]
+    ema20_value = float(ema20_feature.value) if ema20_feature.available else None
+    today_1m = [
+        c for c in index_builder.candles("1m") if c.start.date() == exchange_now.date()
+    ]
+    market_context = build_market_context(
+        seeds, index_builder.candles("5m"), index_builder.candles("15m"), today_1m,
+        atr_value, exchange_now, strategy_settings, config.trading.market_open,
+    )
+    print("=== STRATEGY CONTEXT REPORT (in-memory) ===")
+    print(f"structure: ready={market_context.structure.ready} {market_context.structure.reason}")
+    for level in market_context.structure.levels[:12]:
+        print(f"  level {level.price:g} score={level.score:g} sources={list(level.sources)}")
+    print(f"5m: {market_context.tf5.trend} ({market_context.tf5.reason})")
+    print(f"15m: {market_context.tf15.trend} ({market_context.tf15.reason})")
+    index_quote_now = collector.quote(index_key)
+    spot_now = (
+        float(index_quote_now.ltp) if index_quote_now is not None and index_quote_now.ltp else None
+    )
+    assessments_by_type = {}
+    for candidate in candidates:
+        option_type = "CE" if candidate.direction == "BULLISH" else "PE"
+        if option_type not in assessments_by_type:
+            assessments_by_type[option_type] = assess_candidate(
+                option_type, candidate, market_context, spot_now, atr_value, ema20_value,
+                today_1m, None, exchange_now,
+                dt.time.fromisoformat(config.trading.market_open), strategy_settings,
+            )
+            print(f"assessment: {assessments_by_type[option_type].log_line()}")
+    if not assessments_by_type:
+        print("assessment: no directional candidate to assess")
     scoring_settings = scoring_settings_from_config(config)
     print("=== OPPORTUNITY SCORE REPORT (in-memory; ranking evidence, not a probability) ===")
     for scoring_direction in ("CE", "PE"):
@@ -312,13 +360,15 @@ def main() -> int:
         score = score_opportunity(
             config=scoring_settings,
             **build_scoring_contexts(
-                scoring_direction, snapshot, regime, candidates, last_close
+                scoring_direction, snapshot, regime, candidates, last_close,
+                assessment=assessments_by_type.get(scoring_direction),
+                strategy_settings=strategy_settings,
             ),
         )
         print(
             f"{score.direction}: raw={score.raw_score:g} "
-            f"normalized={score.normalized_score:g} band={score.band} "
-            f"coverage={score.coverage_percent:g}% "
+            f"signal_quality={score.normalized_score:g} band={score.band} "
+            f"data_confidence={score.coverage_percent:g}% "
             f"eligible_by_score={score.alert_eligible_by_score} "
             f"version={score.scoring_version}"
         )
@@ -390,6 +440,9 @@ def main() -> int:
             print(f"    caution: {reason}")
         if assessment.unavailable:
             print(f"    unavailable: {list(assessment.unavailable)}")
+    selections_by_type = {}
+    for selection in selections:
+        selections_by_type.setdefault(selection.option_type, selection)
     scores_by_type = {}
     for scoring_direction in ("CE", "PE"):
         index_quote = collector.quote(index_key)
@@ -398,11 +451,11 @@ def main() -> int:
             **build_scoring_contexts(
                 scoring_direction, snapshot, regime, candidates,
                 float(index_quote.ltp) if index_quote is not None and index_quote.ltp else None,
+                assessment=assessments_by_type.get(scoring_direction),
+                selection=selections_by_type.get(scoring_direction),
+                strategy_settings=strategy_settings,
             ),
         )
-    selections_by_type = {}
-    for selection in selections:
-        selections_by_type.setdefault(selection.option_type, selection)
     index_quote = collector.quote(index_key)
     required_allowed, required_blocking = data_gate({index_key: results[index_key]})
     risk_settings = risk_settings_from_config(config)
@@ -420,6 +473,7 @@ def main() -> int:
             scores=scores_by_type,
             selections=selections_by_type,
             active_expiry=universe.expiry,
+            assessments=assessments_by_type,
         ),
         InMemorySignalState(),
         risk_settings,

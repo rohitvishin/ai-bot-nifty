@@ -5,13 +5,12 @@ Contracts honoured:
 - Warm-up rules: indicators require their full look-back (EMA n needs n
   values, RSI/ATR use Wilder smoothing seeded over period+1 observations).
   Shorter inputs yield an UNAVAILABLE result, never a partial value.
-- Missing inputs stay unavailable: VWAP requires session volume for every
-  contributing candle; without volume the VWAP is not fabricated.
+- Missing inputs stay unavailable and are never fabricated. (There is no
+  VWAP: the NIFTY spot feed carries no traded volume.)
 - Results expose availability metadata (available flag + reason).
 
 Correlation policy (documented for the scoring engine):
-- EMA20/EMA50 slope, RSI and price-vs-VWAP location are all derived from
-  the same close series and are strongly correlated. Later phases must
+- EMA20/EMA50 slope and RSI are both derived from the same close series and are strongly correlated. Later phases must
   treat them as views on a shared momentum/structure evidence group, not
   as independent votes.
 - ATR and realized volatility both measure dispersion; they must feed a
@@ -113,32 +112,6 @@ def atr(candles: typing.Sequence[typing.Any], period: int = ATR_PERIOD) -> Featu
     return FeatureResult("atr", value, True)
 
 
-def vwap(candles: typing.Sequence[typing.Any]) -> FeatureResult:
-    """Session VWAP over completed candles; requires volume on every candle.
-
-    The index feed carries no traded volume, so index VWAP is expected to be
-    unavailable; it must never be approximated from price alone.
-    """
-    if not candles:
-        return unavailable("vwap", "no completed session candles")
-    numerator = 0.0
-    denominator = 0.0
-    for candle in candles:
-        volume = candle.volume
-        if volume is None:
-            return unavailable(
-                "vwap", "session volume missing on at least one candle"
-            )
-        typical = (
-            float(candle.high) + float(candle.low) + float(candle.close)
-        ) / 3.0
-        numerator += typical * volume
-        denominator += volume
-    if denominator <= 0:
-        return unavailable("vwap", "session volume sums to zero")
-    return FeatureResult("vwap", numerator / denominator, True)
-
-
 def session_range(candles: typing.Sequence[typing.Any]) -> dict[str, FeatureResult]:
     """Intraday high/low/range from completed session candles."""
     if not candles:
@@ -205,7 +178,6 @@ def build_price_features(
     features.update(ema_pair(closes))
     features["rsi"] = rsi(closes)
     features["atr"] = atr(candles_1m)
-    features["vwap"] = vwap(candles_1m)
     features.update(session_range(candles_1m))
     features["swing_levels"] = swing_levels(candles_1m)
     features["prior_close"] = prior_close(quote)

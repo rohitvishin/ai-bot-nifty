@@ -27,7 +27,6 @@ from features.technical import (
     rsi,
     session_range,
     swing_levels,
-    vwap,
 )
 from features.volatility import (
     build_volatility_features,
@@ -159,27 +158,14 @@ def test_atr_warm_up_enforced():
     assert result.available is False and "warm-up" in result.detail
 
 
-# -------------------------------------------------------------------- VWAP
-def test_vwap_known_answer_with_volume():
-    candles = [
-        candle(0, high=11, low=9, close=10, volume=10),
-        candle(1, high=12, low=10, close=11, volume=20),
-    ]
-    result = vwap(candles)
-    # typical prices 10 and 11: (10*10 + 11*20)/30 = 320/30
-    assert result.value == pytest.approx(320.0 / 30.0)
-    assert result.available is True
+# -------------------------------------------------------------------- no VWAP
+def test_price_features_contain_no_vwap():
+    """The NIFTY spot feed has no traded volume, so no VWAP is calculated."""
+    import features.technical as technical
 
-
-def test_vwap_unavailable_without_volume_or_candles():
-    missing_volume = [
-        candle(0, high=11, low=9, close=10, volume=None),
-        candle(1, high=12, low=10, close=11, volume=5),
-    ]
-    result = vwap(missing_volume)
-    assert result.available is False
-    assert "volume" in result.detail
-    assert vwap([]).available is False
+    assert not hasattr(technical, "vwap")
+    candles = [candle(i, high=11 + i, low=9 + i, close=10 + i, volume=10) for i in range(60)]
+    assert "vwap" not in technical.build_price_features(candles)
 
 
 # ----------------------------------------------------- range/swings/close
@@ -376,7 +362,7 @@ def test_snapshot_with_warm_history_exposes_available_features():
     assert snapshot.price["ema50"].available is True
     assert snapshot.price["rsi"].available is True
     assert snapshot.price["atr"].available is True
-    assert snapshot.price["vwap"].available is True
+    assert "vwap" not in snapshot.price
     assert snapshot.price["prior_close"].value == 25719.45
     assert snapshot.price["session_high"].value == pytest.approx(151.0)
     assert snapshot.volatility["realized_volatility"].available is True

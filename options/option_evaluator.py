@@ -47,6 +47,7 @@ class OptionSettings:
     min_abs_delta: float = 0.25
     max_abs_delta: float = 0.75
     require_premium_confirmation: bool = False
+    ltp_mismatch_percent: float = 3.0
     market_open: str = "09:15"
     market_close: str = "15:30"
 
@@ -63,6 +64,8 @@ class OptionSettings:
             raise ValueError("max_quote_age_seconds must be positive")
         if self.min_minutes_to_close < 0:
             raise ValueError("min_minutes_to_close must be non-negative")
+        if self.ltp_mismatch_percent < 0:
+            raise ValueError("ltp_mismatch_percent must be non-negative")
         if not 0.0 <= self.min_abs_delta < self.max_abs_delta <= 1.0:
             raise ValueError("delta bounds must satisfy 0 <= min < max <= 1")
 
@@ -83,6 +86,7 @@ def option_settings_from_config(config: typing.Any) -> OptionSettings:
         min_abs_delta=float(options.min_abs_delta),
         max_abs_delta=float(options.max_abs_delta),
         require_premium_confirmation=bool(options.require_premium_confirmation),
+        ltp_mismatch_percent=float(options.ltp_mismatch_percent),
         market_open=str(config.trading.market_open),
         market_close=str(config.trading.market_close),
     )
@@ -278,12 +282,32 @@ def evaluate_contract(
                 f"spread {spread_percent:.2f}% within {settings.max_spread_percent:g}%"
             )
 
+    # --- LTP versus the displayed market -------------------------------------
+    # The LTP is the last trade, the bid/ask the current market. A fresh feed
+    # with an LTP outside the spread means the last trade is simply older, so
+    # this is not a rejection (a stale feed is already rejected above and a
+    # crossed market below). Executable prices are the ask for entry and the
+    # bid for exit; the LTP is for observation only.
+    metrics["entry_price_basis"] = "ASK"
+    metrics["exit_price_basis"] = "BID"
+    if spread_percent is not None and settings.ltp_mismatch_percent > 0:
+        mid = (float(view.ask_price) + float(view.bid_price)) / 2.0
+        outside = max(float(view.bid_price) - ltp, ltp - float(view.ask_price), 0.0)
+        mismatch = outside / mid * 100.0
+        metrics["ltp_outside_spread_percent"] = round(mismatch, 3)
+        if mismatch > settings.ltp_mismatch_percent:
+            cautions.append(
+                f"LTP {ltp:g} is {mismatch:.1f}% outside the bid/ask "
+                f"{view.bid_price:g}/{view.ask_price:g}: the last trade is older than "
+                "the displayed market; executable bid/ask prices are used"
+            )
     # --- liquidity: depth, volume, OI ---------------------------------------
     if view.bid_qty is None or view.ask_qty is None:
         fails.append("critical data missing: bid/ask depth quantities unavailable")
     else:
         depth = min(int(view.bid_qty), int(view.ask_qty))
         metrics["min_top_depth_qty"] = depth
+        metrics["bid_qty"], metrics["ask_qty"] = int(view.bid_qty), int(view.ask_qty)
         if depth < settings.min_bid_qty:
             fails.append(
                 f"thin top-of-book depth {depth} below minimum {settings.min_bid_qty}"
@@ -359,6 +383,10 @@ def evaluate_contract(
             )
         else:
             passes.append(f"|delta| {abs(delta):.2f} within the accepted range")
+    if delta is not None and view.greeks:
+        gamma = view.greeks.get("gamma")
+        if gamma is not None and float(gamma) > 0:
+            metrics["gamma"] = float(gamma)
     if view.iv is not None and view.iv > 0:
         metrics["iv"] = float(view.iv)
 

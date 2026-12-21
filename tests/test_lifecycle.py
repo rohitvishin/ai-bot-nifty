@@ -187,7 +187,7 @@ def store():
 
 
 def test_system_notices_are_signal_free_idempotent_and_validated(store):
-    assert store.schema_version() == 4
+    assert store.schema_version() == 5
     assert store.enqueue_system_notice("system:started:1", "hello", AT) is True
     assert store.enqueue_system_notice("system:started:1", "hello again", AT) is False
     row = store.get_notification("system:started:1")
@@ -248,7 +248,7 @@ def test_v2_database_migrates_to_v3_keeping_rows(tmp_path):
     raw.close()
 
     migrated = OperationalStore(path)
-    assert migrated.schema_version() == 4
+    assert migrated.schema_version() == 5
     kept = migrated.get_notification("alert:SIG-V2")
     assert kept["signal_id"] == "SIG-V2" and kept["message_text"] == "stored alert text"
     assert kept["created_at"] is None  # legacy rows have no timestamp

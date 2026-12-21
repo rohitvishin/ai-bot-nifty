@@ -29,9 +29,12 @@ Rules honoured:
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import typing
 from dataclasses import dataclass, field
+
+from intelligence.market_structure import underlying_move_for_premium_gain
 
 STATE_BUY_CE = "BUY_CE"
 STATE_BUY_PE = "BUY_PE"
@@ -59,6 +62,8 @@ class RiskSettings:
     fees_percent: float = 0.1
     slippage_points: float = 0.5
     max_spot_drift_points: float = 25.0
+    room_target_fraction: float = 0.6
+    room_buffer_atr: float = 0.25
 
     def validate(self) -> None:
         if self.max_daily_trades < 0:
@@ -91,6 +96,8 @@ def risk_settings_from_config(config: typing.Any) -> RiskSettings:
         fees_percent=float(risk.fees_percent),
         slippage_points=float(risk.slippage_points),
         max_spot_drift_points=float(risk.max_spot_drift_points),
+        room_target_fraction=float(config.strategy.room_target_fraction),
+        room_buffer_atr=float(config.strategy.room_buffer_atr),
     )
     settings.validate()
     return settings
@@ -117,6 +124,10 @@ class RiskInputs:
     scores: typing.Mapping[str, typing.Any]  # "CE"/"PE" -> OpportunityScore
     selections: typing.Mapping[str, typing.Any]  # "CE"/"PE" -> ContractSelection
     active_expiry: dt.date
+    # "CE"/"PE" -> StrategyAssessment. None means the strategy-context layer is
+    # not wired (legacy callers); a mapping enforces it, and a candidate with no
+    # assessment then waits instead of passing unchecked.
+    assessments: typing.Mapping[str, typing.Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +164,10 @@ class RiskPlan:
     reward_risk_estimate: float
     assumptions: tuple[str, ...]
     cautions: tuple[str, ...]
+    required_underlying_move: float | None = None
+    required_move_basis: str | None = None
+    room_points: float | None = None
+    room_ratio: float | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +189,7 @@ class SignalDecision:
     trades_today: int
     max_daily_trades: int
     gates: dict[str, bool] = field(default_factory=dict)
+    assessment: typing.Any = None  # StrategyAssessment of the chosen direction
 
     @property
     def actionable(self) -> bool:
@@ -308,13 +324,18 @@ def decide(
             f"{score.normalized_score:g} ({score.band}), reward/risk estimate "
             f"{plan.reward_risk_estimate:.2f}"
         )
-        return _decision(
+        decision = _decision(
             STATE_BUY_CE if option_type == _CE else STATE_BUY_PE,
             option_type, inputs, reasons, [], [], plan,
             _score_summary(score), candidate.candidate_id, candidate.setup_type,
             plan.trading_symbol, plan.instrument_key, key,
             trades_today, settings, gates,
         )
+        if inputs.assessments is not None:
+            decision = dataclasses.replace(
+                decision, assessment=inputs.assessments.get(option_type)
+            )
+        return decision
     state_name = STATE_WAIT if waits else STATE_NO_TRADE
     return _decision(
         state_name, None, inputs, reasons, vetoes, waits, None, {},
@@ -327,6 +348,8 @@ def _score_summary(score: typing.Any) -> dict[str, typing.Any]:
         "normalized_score": score.normalized_score,
         "band": score.band,
         "coverage_percent": score.coverage_percent,
+        "signal_quality": score.normalized_score,
+        "data_confidence": score.coverage_percent,
         "scoring_version": score.scoring_version,
         "note": "evidence ranking, not a probability of profit",
     }
@@ -372,20 +395,44 @@ def _evaluate_candidate(
     }
     now = inputs.exchange_now
 
+    # ----- strategy context: rejections and missing critical inputs.
+    assessment = None
+    if inputs.assessments is not None:
+        assessment = inputs.assessments.get(option_type)
+        if assessment is None:
+            waits.append("no strategy assessment for this direction")
+            return result
+        if assessment.hard_rejects:
+            vetoes.extend(assessment.hard_rejects)
+            return result
+        if assessment.critical_missing:
+            waits.append(
+                "critical inputs unavailable: " + ", ".join(assessment.critical_missing)
+                + "; not eligible until they are available"
+            )
+            return result
+
     # ----- score qualification (qualifies only; never overrides a gate).
     score = inputs.scores.get(option_type)
     result["score"] = score
     if score is None:
         waits.append("no opportunity score available")
         return result
+    critical = list(getattr(score, "critical_missing", ()) or ())
+    if critical:
+        waits.append(
+            "critical score inputs unavailable: " + ", ".join(critical)
+            + "; not eligible until they are available"
+        )
+        return result
     if not score.coverage_sufficient:
         waits.append(
-            f"score evidence coverage {score.coverage_percent:g}% is below the minimum"
+            f"data confidence {score.coverage_percent:g}% is below the minimum"
         )
         return result
     if not score.alert_eligible_by_score:
         waits.append(
-            f"normalized score {score.normalized_score:g} ({score.band}) does "
+            f"signal quality {score.normalized_score:g} ({score.band}) does "
             "not reach the alert threshold"
         )
         return result
@@ -475,6 +522,34 @@ def _evaluate_candidate(
     target_distance = settings.target_r_multiple * distance
     reward_points = delta_abs * target_distance
     spot_target = spot + target_distance if bullish else spot - target_distance
+    gamma = (contract.metrics or {}).get("gamma")
+    required_move, move_basis = underlying_move_for_premium_gain(
+        reward_points, delta_abs, gamma
+    )
+    room_points = room_ratio = None
+    if assessment is not None:
+        room = assessment.room
+        room_points, room_ratio = room.room_points, room.room_ratio
+        if not room.available or required_move is None:
+            waits.append(
+                "remaining-room check unavailable "
+                f"({room.reason if not room.available else 'no usable Greeks'}); "
+                "not eligible until it can be assessed"
+            )
+            return result
+        if not room.open_room:
+            atr = assessment.atr or 0.0
+            usable = room.room_points - settings.room_buffer_atr * atr
+            needed = settings.room_target_fraction * required_move
+            if usable < needed:
+                vetoes.append(
+                    f"insufficient room for the option target: {room.reason}; usable "
+                    f"room {usable:.1f} points after a {settings.room_buffer_atr:g} ATR "
+                    f"buffer is below {settings.room_target_fraction:g} x the "
+                    f"{required_move:.1f}-point underlying move the target needs "
+                    f"({move_basis})"
+                )
+                return result
     risk_costs = estimate_costs(float(ask), premium_at_invalidation, quantity, settings)
     reward_costs = estimate_costs(float(ask), float(ask) + reward_points, quantity, settings)
     gross_risk = risk_points * quantity
@@ -545,9 +620,13 @@ def _evaluate_candidate(
         net_risk_estimate=net_risk,
         net_reward_estimate=net_reward,
         reward_risk_estimate=reward_risk,
+        required_underlying_move=required_move,
+        required_move_basis=move_basis,
+        room_points=room_points,
+        room_ratio=room_ratio,
         assumptions=(
             "ESTIMATE: premium move modelled as |delta| x spot move; gamma and "
-            "IV changes ignored",
+            "IV changes ignored in the premium target",
             f"ESTIMATE: target = {settings.target_r_multiple:g}x the spot risk distance",
             f"ESTIMATE: costs = brokerage {settings.brokerage_per_order:g}/order x2, "
             f"fees {settings.fees_percent:g}% of turnover, slippage "

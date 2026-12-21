@@ -64,7 +64,7 @@ def db_path(tmp_path):
 
 # ------------------------------------------------------------------ schema
 def test_schema_contains_only_approved_tables_and_guide_columns(store):
-    assert store.schema_version() == SCHEMA_VERSION == 4
+    assert store.schema_version() == SCHEMA_VERSION == 5
     assert set(store.table_names()) <= ALLOWED_TABLES
     assert set(store.table_names()) >= {
         "signals", "signal_events", "notification_events", "daily_state",
@@ -88,7 +88,7 @@ def test_schema_contains_only_approved_tables_and_guide_columns(store):
         "entry_reference", "target_price", "stop_loss_price",
         "opportunity_score", "score_breakdown_json", "market_regime",
         "setup_type", "status", "outcome_at", "observed_premium",
-        "outcome_detail"}
+        "outcome_detail", "exit_reason", "exit_price_basis", "scoring_version"}
     assert set(store.column_names("daily_state")) == {
         "trading_date", "actual_trade_count", "updated_at"}
     assert set(store.column_names("data_quality_events")) == {
@@ -111,7 +111,12 @@ def test_schema_contains_only_approved_tables_and_guide_columns(store):
 
 # Per-opportunity scalars whose names contain a guarded word but which store
 # no market data: a count of 1m candle closes between signal and outcome.
-SCALAR_COLUMN_EXEMPTIONS = frozenset({"completed_candles_before_outcome"})
+# opportunity_context also keeps ONE snapshot of the selected contract's quote
+# facts at alert time (never a series), plus leg candle counts.
+SCALAR_COLUMN_EXEMPTIONS = frozenset({
+    "completed_candles_before_outcome", "leg_candle_count",
+    "option_bid", "option_ask", "option_bid_qty", "option_ask_qty", "option_volume",
+})
 
 
 def test_no_market_data_storage_is_possible_by_construction(store):
@@ -459,7 +464,8 @@ def test_inspection_helpers_report_sizes(db_path):
     assert on_disk.size_bytes() and on_disk.size_bytes() > 0
     counts = on_disk.row_counts()
     assert set(counts) == {"signals", "signal_events", "notification_events",
-                           "opportunity_metrics",
+                           "opportunity_metrics", "opportunity_context",
+                           "opportunity_excursions",
                            "daily_state", "data_quality_events", "opportunities"}
     on_disk.close()
     assert OperationalStore(":memory:").size_bytes() is None

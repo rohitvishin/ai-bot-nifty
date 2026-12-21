@@ -46,8 +46,8 @@ def test_alert_contains_every_required_section_and_value(bundle):
         "NIFTY SIGNAL ENGINE", "BUY NIFTY CE", f"Signal ID: {signal_id}",
         "Time: 2026-12-14 10:30:05 IST", "Regime: TRENDING_BULLISH",
         "Setup: Breakout + successful retest",
-        "Opportunity score: 89/100 (STRONG)", "Score coverage: 90%",
-        "Score parts:", "Structure 25/25", "VWAP unavailable",
+        "Signal quality: 81/100 (GOOD)", "Data confidence: 90%",
+        "Score parts:", "Regime 10/10", "Participation unavailable",
         "NIFTY Spot: 26,000.00", "Contract: NIFTY 26000 CE 17 DEC 26",
         "Expiry: 2026-12-17", "Strike: 26,000", "Option LTP: 99.50",
         "Bid / Ask: 99.00 / 100.00", "Entry zone: 100.00 - 100.50",
@@ -451,3 +451,42 @@ def test_dispatch_settings_validation():
                 dict(retry_base_seconds=0), dict(retry_base_seconds=10, retry_max_seconds=5)):
         with pytest.raises(ValueError):
             DispatchSettings(**bad).validate()
+
+
+
+def strategy_assessment_stub():
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        leg=SimpleNamespace(available=True, maturity="DEVELOPING", leg_move_atr=2.6,
+                            leg_move_points=26.0, pace="STEADY"),
+        room=SimpleNamespace(available=True, open_room=False, room_points=48.0,
+                             level_price=26048.0, room_ratio=2.4),
+        mtf=SimpleNamespace(alignment="PARTIAL", setup_class="CONTINUATION",
+                            tf5=SimpleNamespace(trend="BULLISH"), tf15=SimpleNamespace(trend="NEUTRAL")),
+    )
+
+
+def test_alert_carries_leg_room_timeframes_expiry_and_entry_reference(bundle):
+    import dataclasses as dc
+    decision = dc.replace(bundle.decision, assessment=strategy_assessment_stub())
+    candidate = dc.replace(bundle.candidate, expiry=dt.datetime(2026, 12, 14, 11, 15, tzinfo=ZONE))
+    view = build_alert_view(
+        signal_id_for(decision.idempotency_key), decision, bundle.regime_label, candidate,
+        bundle.score, bundle.assessment, bundle.spot, trades_after=1,
+    )
+    text = format_alert(view)
+    for fragment in (
+        "Leg: DEVELOPING (2.6 ATR, 26 pts, steady)",
+        "Room: 48 pts to 26,048 (ratio 2.4x the stop distance)",
+        "Timeframes: 5m Bullish, 15m Neutral (partial, continuation)",
+        "Entry reference (ask): 100.00",
+        "Alert valid until: 11:15 (setup expiry)",
+        "Data confidence: 90%",
+    ):
+        assert fragment in text, fragment
+    assert len(text) < 4096 and "None" not in text
+
+
+def test_alert_without_strategy_context_omits_those_lines_instead_of_inventing_them(bundle):
+    text = format_alert(make_view(bundle))
+    assert "Leg:" not in text and "Room:" not in text and "Timeframes:" not in text

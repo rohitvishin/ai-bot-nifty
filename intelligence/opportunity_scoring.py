@@ -1,96 +1,125 @@
-"""Opportunity scoring engine (Phase 7).
+"""Opportunity scoring engine, version 2.0.
 
-Contract (guide sections 6 and Phase 7):
-- CE and PE opportunities are scored INDEPENDENTLY on a 0-100 scale.
-- Evidence groups and default weights (configurable hypotheses, not proven
-  optimal): market structure/regime 25, setup quality 20, momentum 15,
-  option premium confirmation 15, VWAP/price location 10, participation
-  (volume/OI) 10, volatility suitability 5.
-- Scoring is PROPORTIONAL: each component earns a fraction of its maximum
-  from a documented strength in [0, 1]; it is never purely binary.
-- Correlated measurements are collapsed into ONE component per evidence
-  group (e.g., EMA20/EMA50/RSI feed a single momentum strength) so they can
-  never act as independent full-strength votes.
-- Normalization policy (single, documented): normalized_score =
-  raw_score / available_weight * 100, where unavailable components are
-  excluded from BOTH numerator and denominator. Missing data therefore
-  never silently earns points, and scores remain comparable at equal
-  coverage. When available_weight is zero, normalized_score is defined as
-  0.0 and the result is marked ineligible.
-- coverage_percent / available_weight expose how much configured evidence
-  was actually available; below the configurable minimum coverage the
-  result is incomplete and cannot qualify for an alert by itself.
-- Score thresholds are separate from hard risk/data-quality gates: a high
-  score only qualifies a candidate for further checks and is never a win
-  probability or a guarantee.
-- This module performs pure computation only; it never calls the broker,
-  database or Telegram.
+What changed from 1.0
+---------------------
+- VWAP is gone. The NIFTY spot feed carries no traded volume, so a spot VWAP
+  was always unavailable; it is neither scored nor required.
+- The score is POINTS OUT OF 100, summed over evidence groups. It is not
+  renormalised over the available groups, so a missing input can only lower a
+  score, never raise it (1.0 divided by available weight, which let sparse data
+  look strong).
+- "How attractive is the setup" (signal quality) and "how complete is the
+  evidence" (data confidence) are separate numbers. Missing critical inputs
+  make an opportunity ineligible regardless of its quality.
+- New groups for leg maturity, remaining room and higher-timeframe alignment,
+  which v1 did not measure, so late entries into exhausted moves lose points.
+
+Evidence groups and default weights (configurable hypotheses, not proven optimal)
+-------------------------------------------------------------------------------
+  market structure / regime           10  1m regime vs direction (trending aligned 1,
+                                          ranging 0.5, contrary 0)
+  breakout / retest quality           15  setup class and candle quality from
+                                          intelligence.breakout_quality
+  momentum                            10  1m EMA20/EMA50 + RSI, one bundle
+  leg maturity                        15  FRESH 1, DEVELOPING 0.75, MATURE 0.3, EXHAUSTED 0
+  remaining room                      15  room ratio from min (0) to full-credit (1);
+                                          open room 0.85
+  higher-timeframe alignment          10  STRONG 1, PARTIAL 0.65, NEUTRAL 0.4, COUNTER 0.15
+  option contract quality             10  spread, quote freshness, delta, days to expiry
+  participation (OI / volume / premium) 10 one bundle of option-chain confirmation
+  volatility suitability               5  expansion ratio bands
+
+No evidence is counted twice: the 1m regime, the 1m momentum bundle and the 5m/15m
+trend use different series; leg maturity and room use different measurements
+(distance already travelled versus distance still available); option quality
+looks only at the selected contract.
+
+Critical groups (missing means not eligible): breakout, momentum, leg, room,
+timeframe, option. Structure, participation and volatility are non-critical.
+
+Data confidence is the share of weight whose inputs were available, with a group
+that had only part of its inputs counting by the share present.
+
+Participation caveat: OI changes cannot tell writing from buying, so the OI
+reading (put OI falling and call OI rising read as bullish, mirrored for bearish)
+is treated as weak confirmation inside a 10-point bundle, never as a driver.
 """
-
 from __future__ import annotations
 
 import typing
 from dataclasses import dataclass, field
 
-SCORING_VERSION = "1.0"
+SCORING_VERSION = "2.0"
 
 DIRECTION_CE = "CE"
 DIRECTION_PE = "PE"
 
-BAND_STRONG = "STRONG"
-BAND_MODERATE = "MODERATE"
-BAND_WEAK = "WEAK"
-BAND_POOR = "POOR"
+BAND_HIGH = "HIGH"
+BAND_GOOD = "GOOD"
+BAND_FAIR = "FAIR"
+BAND_LOW = "LOW"
+BAND_THRESHOLDS = ((85.0, BAND_HIGH), (75.0, BAND_GOOD), (60.0, BAND_FAIR))
 
 STRUCTURE = "market_structure_regime"
-SETUP = "setup_quality"
+BREAKOUT = "breakout_retest_quality"
 MOMENTUM = "momentum"
-OPTION_PREMIUM = "option_premium_confirmation"
-VWAP_LOCATION = "vwap_price_location"
-PARTICIPATION = "participation_volume_oi"
+LEG = "leg_maturity"
+ROOM = "remaining_room"
+MTF = "timeframe_alignment"
+OPTION = "option_contract_quality"
+PARTICIPATION = "participation_oi_volume"
 VOLATILITY = "volatility_suitability"
+
+CRITICAL_COMPONENTS = frozenset({BREAKOUT, MOMENTUM, LEG, ROOM, MTF, OPTION})
+
+LEG_STRENGTH = {"FRESH": 1.0, "DEVELOPING": 0.75, "MATURE": 0.3, "EXHAUSTED": 0.0}
+MTF_STRENGTH = {"STRONG": 1.0, "PARTIAL": 0.65, "NEUTRAL": 0.4, "COUNTER_REGIME": 0.15}
+OPEN_ROOM_STRENGTH = 0.85
 
 
 @dataclass(frozen=True)
 class ScoringWeights:
-    structure_regime: float = 25.0
-    setup_quality: float = 20.0
-    momentum: float = 15.0
-    option_premium: float = 15.0
-    vwap_location: float = 10.0
+    structure: float = 10.0
+    breakout: float = 15.0
+    momentum: float = 10.0
+    leg: float = 15.0
+    room: float = 15.0
+    mtf: float = 10.0
+    option: float = 10.0
     participation: float = 10.0
-    volatility_suitability: float = 5.0
+    volatility: float = 5.0
+
+    def as_mapping(self) -> dict[str, float]:
+        return {
+            STRUCTURE: self.structure, BREAKOUT: self.breakout,
+            MOMENTUM: self.momentum, LEG: self.leg, ROOM: self.room,
+            MTF: self.mtf, OPTION: self.option,
+            PARTICIPATION: self.participation, VOLATILITY: self.volatility,
+        }
 
     @property
     def total(self) -> float:
-        return (
-            self.structure_regime
-            + self.setup_quality
-            + self.momentum
-            + self.option_premium
-            + self.vwap_location
-            + self.participation
-            + self.volatility_suitability
-        )
+        return sum(self.as_mapping().values())
 
     def validate(self) -> None:
-        values = [
-            self.structure_regime, self.setup_quality, self.momentum,
-            self.option_premium, self.vwap_location, self.participation,
-            self.volatility_suitability,
-        ]
+        values = self.as_mapping().values()
         if any(value < 0 for value in values):
             raise ValueError("scoring weights must be non-negative")
-        if sum(values) <= 0:
-            raise ValueError("scoring weights must sum to a positive total")
+        if abs(self.total - 100.0) > 0.01:
+            raise ValueError(
+                f"scoring weights must total 100 (got {self.total:g}): scores are "
+                "points out of 100 and are never renormalised"
+            )
 
 
 @dataclass(frozen=True)
 class ScoringSettings:
     weights: ScoringWeights
     alert_threshold: float = 75.0
-    min_coverage_percent: float = 70.0
+    min_data_confidence: float = 70.0
     min_option_contracts: int = 5
+    max_spread_percent: float = 5.0  # spread that earns zero in the option group
+    max_quote_age_seconds: float = 10.0
     scoring_version: str = SCORING_VERSION
 
 
@@ -99,8 +128,12 @@ class ScoringSettings:
 class StructureContext:
     regime: str | None
     regime_available: bool
-    range_position: float | None = None  # latest close position within session range, 0..1
-    range_position_available: bool = False
+
+
+@dataclass(frozen=True)
+class BreakoutContext:
+    quality: float | None  # 0..1, None when unavailable
+    classification: str | None = None
 
 
 @dataclass(frozen=True)
@@ -110,20 +143,38 @@ class MomentumContext:
 
 
 @dataclass(frozen=True)
-class OptionConfirmationContext:
-    premium_alignment: float | None  # 0..1 strength of premium movement alignment
-    contracts_covered: int = 0
+class LegContext:
+    maturity: str | None  # FRESH / DEVELOPING / MATURE / EXHAUSTED
 
 
 @dataclass(frozen=True)
-class VwapContext:
-    vwap_offset: float | None  # -1..1 normalized close-vs-VWAP offset
+class RoomContext:
+    available: bool
+    room_ratio: float | None = None
+    open_room: bool = False
+    min_ratio: float = 1.0
+    full_credit_ratio: float = 3.0
+
+
+@dataclass(frozen=True)
+class MtfContext:
+    alignment: str | None  # STRONG / PARTIAL / NEUTRAL / COUNTER_REGIME / None
+
+
+@dataclass(frozen=True)
+class OptionQualityContext:
+    spread_percent: float | None = None
+    quote_age_seconds: float | None = None
+    delta_abs: float | None = None
+    days_to_expiry: int | None = None
 
 
 @dataclass(frozen=True)
 class ParticipationContext:
     oi_alignment: float | None  # 0..1
     volume_alignment: float | None  # 0..1
+    premium_alignment: float | None = None  # 0..1
+    premium_contracts: int = 0
 
 
 @dataclass(frozen=True)
@@ -138,15 +189,16 @@ class ComponentScore:
     maximum: float
     available: bool
     detail: str
+    confidence: float = 1.0  # share of this group's inputs that were present
 
 
 @dataclass(frozen=True)
 class OpportunityScore:
     direction: str
     raw_score: float
-    normalized_score: float
+    normalized_score: float  # == raw_score; kept for the persistence/alert contract
     band: str
-    coverage_percent: float
+    coverage_percent: float  # data confidence, 0..100
     available_weight: float
     component_scores: dict[str, ComponentScore]
     unavailable_components: list[str]
@@ -154,51 +206,86 @@ class OpportunityScore:
     scoring_version: str
     coverage_sufficient: bool
     alert_eligible_by_score: bool
+    critical_missing: list[str] = field(default_factory=list)
+
+    @property
+    def signal_quality(self) -> float:
+        return self.normalized_score
+
+    @property
+    def data_confidence(self) -> float:
+        return self.coverage_percent
 
 
 def scoring_settings_from_config(config: typing.Any) -> "ScoringSettings":
     """Build scoring settings from the typed application config."""
     scoring = config.scoring
+    options = getattr(config, "options", None)
     return ScoringSettings(
         weights=ScoringWeights(
-            structure_regime=float(scoring.weight_structure),
-            setup_quality=float(scoring.weight_setup),
+            structure=float(scoring.weight_structure),
+            breakout=float(scoring.weight_breakout),
             momentum=float(scoring.weight_momentum),
-            option_premium=float(scoring.weight_option_premium),
-            vwap_location=float(scoring.weight_vwap),
+            leg=float(scoring.weight_leg),
+            room=float(scoring.weight_room),
+            mtf=float(scoring.weight_mtf),
+            option=float(scoring.weight_option),
             participation=float(scoring.weight_participation),
-            volatility_suitability=float(scoring.weight_volatility),
+            volatility=float(scoring.weight_volatility),
         ),
         alert_threshold=float(scoring.alert_threshold),
-        min_coverage_percent=float(scoring.min_coverage_percent),
+        min_data_confidence=float(scoring.min_data_confidence),
         min_option_contracts=int(scoring.min_option_contracts),
+        max_spread_percent=float(options.max_spread_percent) if options else 5.0,
+        max_quote_age_seconds=float(options.max_quote_age_seconds) if options else 10.0,
     )
 
 
-def _clamp01(value: float) -> float:
-
+def _clamp01(value: float | None) -> float:
     if value is None:
         return 0.0
     return max(0.0, min(1.0, float(value)))
 
 
-def band_for(normalized: float) -> str:
-    if normalized >= 75.0:
-        return BAND_STRONG
-    if normalized >= 60.0:
-        return BAND_MODERATE
-    if normalized >= 45.0:
-        return BAND_WEAK
-    return BAND_POOR
+def band_for(score: float) -> str:
+    for threshold, name in BAND_THRESHOLDS:
+        if score >= threshold:
+            return name
+    return BAND_LOW
+
+
+def _record(
+    components: dict[str, ComponentScore],
+    unavailable: list[str],
+    name: str,
+    maximum: float,
+    strength: float | None,
+    detail: str,
+    confidence: float = 1.0,
+) -> None:
+    if strength is None or maximum <= 0:
+        components[name] = ComponentScore(0.0, maximum, False, detail, 0.0)
+        if maximum > 0:
+            unavailable.append(name)
+        return
+    components[name] = ComponentScore(
+        earned=_clamp01(strength) * maximum,
+        maximum=maximum,
+        available=True,
+        detail=detail,
+        confidence=max(0.0, min(1.0, confidence)),
+    )
 
 
 def score_opportunity(
     direction: str,
     market_context: StructureContext,
-    setup_candidate: typing.Any | None,
+    breakout_context: BreakoutContext,
     momentum_features: MomentumContext,
-    option_confirmation: OptionConfirmationContext,
-    vwap_context: VwapContext,
+    leg_context: LegContext,
+    room_context: RoomContext,
+    mtf_context: MtfContext,
+    option_context: OptionQualityContext,
     participation_context: ParticipationContext,
     volatility_context: VolatilityContext,
     config: ScoringSettings,
@@ -211,364 +298,181 @@ def score_opportunity(
     unavailable: list[str] = []
     explanations: list[str] = []
 
-    # --- market structure and regime (correlated location views collapsed).
+    # --- market structure / regime (1m series).
     regime_strength: float | None = None
+    detail = "regime unavailable"
     if market_context.regime_available:
         regime = market_context.regime
-        desired = (
-            "TRENDING_BULLISH" if direction == DIRECTION_CE else "TRENDING_BEARISH"
-        )
-        contrary = (
-            "TRENDING_BEARISH" if direction == DIRECTION_CE else "TRENDING_BULLISH"
-        )
+        desired = "TRENDING_BULLISH" if direction == DIRECTION_CE else "TRENDING_BEARISH"
+        contrary = "TRENDING_BEARISH" if direction == DIRECTION_CE else "TRENDING_BULLISH"
         if regime == desired:
-            regime_strength = 1.0
-            explanations.append(
-                f"regime {regime} aligns fully with the {direction} opportunity"
-            )
+            regime_strength, detail = 1.0, f"regime {regime} aligns with the {direction}"
         elif regime == contrary:
-            regime_strength = 0.0
-            explanations.append(
-                f"regime {regime} is contrary to the {direction} opportunity"
-            )
+            regime_strength, detail = 0.0, f"regime {regime} is contrary to the {direction}"
         elif regime == "RANGING":
-            regime_strength = 0.5
-            explanations.append(
-                "ranging regime gives partial structure credit only"
-            )
+            regime_strength, detail = 0.5, "ranging regime gives partial credit"
         else:
-            regime_strength = 0.0
-            explanations.append(
-                f"regime {regime} grants no directional structure credit"
-            )
-    range_strength = (
-        _clamp01(market_context.range_position)
-        if market_context.range_position_available
-        else None
-    )
-    if direction == DIRECTION_PE and range_strength is not None:
-        range_strength = 1.0 - range_strength
-    if regime_strength is not None and range_strength is not None:
-        structure_strength = 0.6 * regime_strength + 0.4 * range_strength
-        detail = (
-            f"regime strength {regime_strength:.2f} blended with session-range "
-            f"position strength {range_strength:.2f}"
-        )
-    elif regime_strength is not None:
-        structure_strength = regime_strength
-        detail = (
-            f"regime strength {regime_strength:.2f}; session-range position "
-            "unavailable (correlated view excluded, partial coverage)"
-        )
-    elif range_strength is not None:
-        structure_strength = range_strength
-        detail = (
-            f"session-range position strength {range_strength:.2f}; regime "
-            "unavailable (correlated view excluded, partial coverage)"
-        )
-    else:
-        structure_strength = None
-        detail = "no structure or regime evidence available"
+            regime_strength, detail = 0.0, f"regime {regime} grants no directional credit"
+    _record(components, unavailable, STRUCTURE, weights.structure, regime_strength, detail)
+
+    # --- breakout / retest quality.
     _record(
-        components, unavailable, STRUCTURE, weights.structure_regime,
-        structure_strength, detail,
+        components, unavailable, BREAKOUT, weights.breakout,
+        breakout_context.quality,
+        f"{breakout_context.classification or 'no setup'} quality "
+        f"{'n/a' if breakout_context.quality is None else f'{breakout_context.quality:.2f}'}",
     )
 
-    # --- setup quality (proportional breakout depth and reward shape).
-    setup_strength: float | None = None
-    setup_detail = "no directional setup candidate available for this direction"
-    if setup_candidate is not None:
-        reference = float(getattr(setup_candidate, "reference_level"))
-        entry = float(getattr(setup_candidate, "entry_trigger"))
-        invalidation = float(getattr(setup_candidate, "invalidation_level"))
-        risk = abs(entry - invalidation)
-        reward_leg = abs(entry - reference)
-        depth = abs(entry - reference)
-        shape_strength = _clamp01(risk / max(reward_leg, 1e-9))
-        depth_strength = _clamp01(depth / max(reward_leg, 1e-9)) if reward_leg > 0 else 0.0
-        setup_strength = 0.5 + 0.5 * shape_strength
-        setup_detail = (
-            f"setup {getattr(setup_candidate, 'setup_type', 'unknown')}: "
-            f"breakout depth {depth_strength:.2f} with invalidation-shape "
-            f"strength {shape_strength:.2f} (risk {risk:.2f} vs reward leg "
-            f"{reward_leg:.2f})"
-        )
-    _record(
-        components, unavailable, SETUP, weights.setup_quality,
-        setup_strength, setup_detail,
-    )
-
-    # --- momentum (single component over correlated indicator bundle).
-    momentum_detail = "momentum bundle unavailable"
+    # --- momentum bundle (1m EMA20/EMA50 and RSI count once).
     momentum_strength = None
+    momentum_detail = "momentum bundle unavailable"
     if momentum_features.direction_agreement is not None:
         momentum_strength = _clamp01(momentum_features.direction_agreement)
         names = ", ".join(momentum_features.contributing_indicators) or "bundle"
-        momentum_detail = (
-            f"correlated momentum bundle ({names}) strength "
-            f"{momentum_strength:.2f}; counted once, never per indicator"
-        )
+        momentum_detail = f"momentum bundle ({names}) strength {momentum_strength:.2f}"
+    _record(components, unavailable, MOMENTUM, weights.momentum, momentum_strength, momentum_detail)
+
+    # --- leg maturity.
+    leg_strength = LEG_STRENGTH.get(leg_context.maturity) if leg_context.maturity else None
     _record(
-        components, unavailable, MOMENTUM, weights.momentum,
-        momentum_strength, momentum_detail,
+        components, unavailable, LEG, weights.leg, leg_strength,
+        f"leg {leg_context.maturity or 'unavailable'}",
     )
 
-    # --- option premium confirmation (direction-side premium movement).
-    premium_strength = None
-    premium_detail = (
-        "option premium confirmation unavailable: monitored premium-change "
-        f"coverage below {config.min_option_contracts} contracts"
-    )
-    if (
-        option_confirmation.premium_alignment is not None
-        and option_confirmation.contracts_covered >= config.min_option_contracts
-    ):
-        premium_strength = _clamp01(option_confirmation.premium_alignment)
-        premium_detail = (
-            f"{direction}-side premium movement alignment strength "
-            f"{premium_strength:.2f} over "
-            f"{option_confirmation.contracts_covered} monitored contracts"
-        )
+    # --- remaining room.
+    room_strength = None
+    room_detail = "room unavailable (market structure not ready)"
+    if room_context.available:
+        if room_context.open_room:
+            room_strength, room_detail = OPEN_ROOM_STRENGTH, "no meaningful opposing level ahead"
+        elif room_context.room_ratio is not None:
+            span = max(room_context.full_credit_ratio - room_context.min_ratio, 1e-9)
+            room_strength = _clamp01((room_context.room_ratio - room_context.min_ratio) / span)
+            room_detail = f"room ratio {room_context.room_ratio:.2f}"
+    _record(components, unavailable, ROOM, weights.room, room_strength, room_detail)
+
+    # --- higher-timeframe alignment.
+    mtf_strength = MTF_STRENGTH.get(mtf_context.alignment) if mtf_context.alignment else None
     _record(
-        components, unavailable, OPTION_PREMIUM, weights.option_premium,
-        premium_strength, premium_detail,
+        components, unavailable, MTF, weights.mtf, mtf_strength,
+        f"5m/15m alignment {mtf_context.alignment or 'unavailable'}",
     )
 
-    # --- VWAP / price location.
-    vwap_strength = None
-    vwap_detail = "VWAP unavailable (index feed carries no session volume)"
-    if vwap_context.vwap_offset is not None:
-        offset = max(-1.0, min(1.0, float(vwap_context.vwap_offset)))
-        oriented = offset if direction == DIRECTION_CE else -offset
-        vwap_strength = _clamp01(0.5 + 0.5 * oriented)
-        vwap_detail = (
-            f"close sits {'above' if oriented >= 0 else 'below'} VWAP "
-            f"(oriented offset {oriented:+.2f}); location strength "
-            f"{vwap_strength:.2f}"
+    # --- option contract quality (selected contract only).
+    option_strength = None
+    option_detail = "no evaluated option contract"
+    if option_context.spread_percent is not None:
+        spread = 1.0 - _clamp01(option_context.spread_percent / max(config.max_spread_percent, 1e-9))
+        parts, weights_used = [(spread, 0.4)], 0.4
+        if option_context.quote_age_seconds is not None:
+            fresh = 1.0 - _clamp01(option_context.quote_age_seconds / max(config.max_quote_age_seconds, 1e-9))
+            parts.append((fresh, 0.2))
+        if option_context.delta_abs is not None:
+            d = option_context.delta_abs
+            delta_score = 1.0 if 0.35 <= d <= 0.65 else _clamp01(
+                1.0 - (0.35 - d) / 0.15 if d < 0.35 else 1.0 - (d - 0.65) / 0.15
+            )
+            parts.append((delta_score, 0.2))
+        if option_context.days_to_expiry is not None:
+            dte = option_context.days_to_expiry
+            parts.append((1.0 if dte >= 2 else 0.6 if dte == 1 else 0.3, 0.2))
+        total = sum(w for _, w in parts)
+        option_strength = sum(v * w for v, w in parts) / total
+        option_detail = (
+            f"spread {option_context.spread_percent:.2f}% quote age "
+            f"{option_context.quote_age_seconds if option_context.quote_age_seconds is not None else 'n/a'}s "
+            f"delta {option_context.delta_abs if option_context.delta_abs is not None else 'n/a'} "
+            f"dte {option_context.days_to_expiry if option_context.days_to_expiry is not None else 'n/a'}"
         )
-    _record(
-        components, unavailable, VWAP_LOCATION, weights.vwap_location,
-        vwap_strength, vwap_detail,
-    )
-
-    # --- participation (OI and volume collapsed into one component).
-    oi = participation_context.oi_alignment
-    volume = participation_context.volume_alignment
-    if oi is not None and volume is not None:
-        participation_strength = 0.5 * _clamp01(oi) + 0.5 * _clamp01(volume)
-        participation_detail = (
-            f"OI alignment {_clamp01(oi):.2f} and volume alignment "
-            f"{_clamp01(volume):.2f} averaged as one participation component"
-        )
-    elif oi is not None:
-        participation_strength = _clamp01(oi)
-        participation_detail = (
-            f"OI alignment {_clamp01(oi):.2f}; volume side unavailable "
-            "(partial coverage)"
-        )
-    elif volume is not None:
-        participation_strength = _clamp01(volume)
-        participation_detail = (
-            f"volume alignment {_clamp01(volume):.2f}; OI side unavailable "
-            "(partial coverage)"
-        )
+        option_confidence = total / 1.0
     else:
-        participation_strength = None
-        participation_detail = "participation evidence unavailable"
+        option_confidence = 0.0
+    _record(
+        components, unavailable, OPTION, weights.option, option_strength, option_detail,
+        confidence=option_confidence,
+    )
+
+    # --- participation: OI, volume and chain premium confirmation as one bundle.
+    parts_available = []
+    if participation_context.oi_alignment is not None:
+        parts_available.append(("OI", _clamp01(participation_context.oi_alignment)))
+    if participation_context.volume_alignment is not None:
+        parts_available.append(("volume", _clamp01(participation_context.volume_alignment)))
+    if (
+        participation_context.premium_alignment is not None
+        and participation_context.premium_contracts >= config.min_option_contracts
+    ):
+        parts_available.append(("premium", _clamp01(participation_context.premium_alignment)))
+    participation_strength = (
+        sum(v for _, v in parts_available) / len(parts_available) if parts_available else None
+    )
     _record(
         components, unavailable, PARTICIPATION, weights.participation,
-        participation_strength, participation_detail,
+        participation_strength,
+        "participation " + (
+            ", ".join(f"{name} {value:.2f}" for name, value in parts_available)
+            if parts_available else "evidence unavailable"
+        ),
+        confidence=len(parts_available) / 3.0,
     )
 
     # --- volatility suitability.
     volatility_strength = None
-    volatility_detail = "volatility expansion unavailable; suitability unscored"
+    volatility_detail = "volatility expansion unavailable"
     if volatility_context.expansion_available and volatility_context.expansion_ratio is not None:
         ratio = float(volatility_context.expansion_ratio)
         if ratio >= 2.0:
-            volatility_strength = 0.0
-            volatility_detail = (
-                f"expansion ratio {ratio:.2f} indicates a volatility blow-out; "
-                "suitability scores zero"
-            )
+            volatility_strength, volatility_detail = 0.0, f"expansion {ratio:.2f}: blow-out"
         elif ratio >= 1.5:
-            volatility_strength = 0.4
-            volatility_detail = (
-                f"expansion ratio {ratio:.2f} is elevated; partial suitability"
-            )
+            volatility_strength, volatility_detail = 0.4, f"expansion {ratio:.2f}: elevated"
         elif ratio >= 0.8:
-            volatility_strength = 1.0
-            volatility_detail = (
-                f"expansion ratio {ratio:.2f} sits in the suitable band"
-            )
+            volatility_strength, volatility_detail = 1.0, f"expansion {ratio:.2f}: suitable"
         else:
-            volatility_strength = 0.5
-            volatility_detail = (
-                f"expansion ratio {ratio:.2f} is compressed; premium movement "
-                "may be muted, partial suitability"
-            )
+            volatility_strength, volatility_detail = 0.5, f"expansion {ratio:.2f}: compressed"
     _record(
-        components, unavailable, VOLATILITY, weights.volatility_suitability,
+        components, unavailable, VOLATILITY, weights.volatility,
         volatility_strength, volatility_detail,
     )
 
-    raw_score = sum(component.earned for component in components.values())
-    available_weight = sum(
-        component.maximum for component in components.values() if component.available
-    )
+    signal_quality = sum(c.earned for c in components.values())
     total_weight = weights.total
-    coverage_percent = (
-        available_weight / total_weight * 100.0 if total_weight > 0 else 0.0
+    available_weight = sum(c.maximum for c in components.values() if c.available)
+    data_confidence = (
+        sum(c.maximum * c.confidence for c in components.values()) / total_weight * 100.0
+        if total_weight > 0 else 0.0
     )
-    normalized = raw_score / available_weight * 100.0 if available_weight > 0 else 0.0
-    band = band_for(normalized)
-    coverage_sufficient = coverage_percent >= config.min_coverage_percent
-    alert_eligible = (
-        coverage_sufficient
-        and normalized >= config.alert_threshold
-        and available_weight > 0
-    )
-    explanations = explanations + [
-        f"component detail [{name}]: {component.detail}"
-        for name, component in components.items()
+    critical_missing = [
+        name for name in unavailable if name in CRITICAL_COMPONENTS
     ]
+    band = band_for(signal_quality)
+    confidence_ok = data_confidence >= config.min_data_confidence
+    eligible = (
+        confidence_ok and not critical_missing and signal_quality >= config.alert_threshold
+    )
+    explanations += [f"[{name}] {c.detail}" for name, c in components.items()]
     explanations.append(
-        f"raw {raw_score:.1f} of available weight {available_weight:.1f} "
-        f"-> normalized {normalized:.1f} ({band}); coverage "
-        f"{coverage_percent:.0f}% of configured evidence"
+        f"signal quality {signal_quality:.1f}/100 ({band}); data confidence "
+        f"{data_confidence:.0f}%"
+        + (f"; critical inputs missing: {', '.join(critical_missing)}" if critical_missing else "")
     )
     return OpportunityScore(
         direction=direction,
-        raw_score=round(raw_score, 4),
-        normalized_score=round(normalized, 4),
+        raw_score=round(signal_quality, 4),
+        normalized_score=round(signal_quality, 4),
         band=band,
-        coverage_percent=round(coverage_percent, 4),
+        coverage_percent=round(data_confidence, 4),
         available_weight=round(available_weight, 4),
         component_scores=components,
         unavailable_components=unavailable,
         explanations=explanations,
         scoring_version=config.scoring_version,
-        coverage_sufficient=coverage_sufficient,
-        alert_eligible_by_score=alert_eligible,
-    )
-
-
-def _record(
-    components: dict[str, ComponentScore],
-    unavailable: list[str],
-    name: str,
-    maximum: float,
-    strength: float | None,
-    detail: str,
-) -> None:
-    if strength is None or maximum <= 0:
-        components[name] = ComponentScore(
-            earned=0.0, maximum=maximum, available=False, detail=detail
-        )
-        if maximum > 0:
-            unavailable.append(name)
-        return
-    clamped = _clamp01(strength)
-    components[name] = ComponentScore(
-        earned=clamped * maximum,
-        maximum=maximum,
-        available=True,
-        detail=detail,
+        coverage_sufficient=confidence_ok and not critical_missing,
+        alert_eligible_by_score=eligible,
+        critical_missing=critical_missing,
     )
 
 
 # ------------------------------------------------ runtime context assembly
-def build_scoring_contexts(
-    direction: str,
-    snapshot: typing.Any,
-    regime_result: typing.Any,
-    candidates: typing.Sequence[typing.Any],
-    last_close: float | None,
-) -> dict[str, typing.Any]:
-    """Derive scoring input contexts from existing in-memory artifacts.
-
-    Pure derivation only: reads the Phase 4 snapshot, the Phase 5 regime
-    result, Phase 6 candidates and the latest index close; performs no IO.
-    """
-    price = snapshot.price
-    volatility = snapshot.volatility
-    chain = snapshot.chain
-
-    regime_available = bool(
-        getattr(regime_result, "regime", "INSUFFICIENT_DATA")
-        not in ("INSUFFICIENT_DATA",)
-    )
-    structure = StructureContext(
-        regime=getattr(regime_result, "regime", None),
-        regime_available=regime_available,
-        range_position=(
-            _range_position(price, last_close) if last_close is not None else None
-        ),
-        range_position_available=(
-            price.get("session_high").available
-            and price.get("session_low").available
-            and last_close is not None
-        ),
-    )
-
-    setup_candidate = None
-    wanted = "BULLISH" if direction == DIRECTION_CE else "BEARISH"
-    for candidate in candidates:
-        if getattr(candidate, "direction", None) == wanted:
-            setup_candidate = candidate
-            break
-
-    momentum = _momentum_context(direction, price)
-
-    premium_alignment, premium_count = _premium_alignment(direction, chain)
-    option_confirmation = OptionConfirmationContext(
-        premium_alignment=premium_alignment,
-        contracts_covered=premium_count,
-    )
-
-    vwap_result = price.get("vwap")
-    vwap_value = getattr(vwap_result, "value", None)
-    offset = None
-    if vwap_result is not None and getattr(vwap_result, "available", False) \
-            and vwap_value and last_close:
-        span = getattr(price.get("session_range"), "value", 0.0) or 0.0
-        scale = max(0.25 * span, 1e-9)
-        offset = max(-1.0, min(1.0, (last_close - vwap_value) / scale))
-    vwap_context = VwapContext(vwap_offset=offset)
-
-    oi_alignment, volume_alignment = _participation_alignments(direction, chain)
-    participation = ParticipationContext(
-        oi_alignment=oi_alignment, volume_alignment=volume_alignment
-    )
-
-    expansion_result = volatility.get("volatility_expansion")
-    volatility_context = VolatilityContext(
-        expansion_ratio=getattr(expansion_result, "value", None),
-        expansion_available=bool(getattr(expansion_result, "available", False)),
-    )
-    return dict(
-        direction=direction,
-        market_context=structure,
-        setup_candidate=setup_candidate,
-        momentum_features=momentum,
-        option_confirmation=option_confirmation,
-        vwap_context=vwap_context,
-        participation_context=participation,
-        volatility_context=volatility_context,
-    )
-
-
-def _range_position(price: typing.Mapping[str, typing.Any], last_close: float) -> float | None:
-    high_result = price.get("session_high")
-    low_result = price.get("session_low")
-    if not (getattr(high_result, "available", False) and getattr(low_result, "available", False)):
-        return None
-    span = float(high_result.value) - float(low_result.value)
-    if span <= 0:
-        return 0.5
-    return _clamp01((last_close - float(low_result.value)) / span)
-
-
 def _momentum_context(direction: str, price: typing.Mapping[str, typing.Any]) -> MomentumContext:
     contributing: list[str] = []
     strengths: list[float] = []
@@ -581,14 +485,12 @@ def _momentum_context(direction: str, price: typing.Mapping[str, typing.Any]) ->
         contributing.append("EMA20/EMA50")
     rsi_result = price.get("rsi")
     if getattr(rsi_result, "available", False):
-        rsi_value = float(rsi_result.value)
-        oriented = (rsi_value - 50.0) / 25.0 * sign
+        oriented = (float(rsi_result.value) - 50.0) / 25.0 * sign
         strengths.append(_clamp01(0.5 + 0.5 * max(-1.0, min(1.0, oriented))))
         contributing.append("RSI")
     agreement = (sum(strengths) / len(strengths)) if strengths else None
     return MomentumContext(
-        direction_agreement=agreement,
-        contributing_indicators=tuple(contributing),
+        direction_agreement=agreement, contributing_indicators=tuple(contributing)
     )
 
 
@@ -614,10 +516,7 @@ def _participation_alignments(direction: str, chain: typing.Any):
     oi_alignment = None
     denominator = abs(ce_oi) + abs(pe_oi)
     if denominator > 0:
-        if direction == DIRECTION_CE:
-            oriented = -pe_oi
-        else:
-            oriented = -ce_oi
+        oriented = -pe_oi if direction == DIRECTION_CE else -ce_oi
         oi_alignment = _clamp01(0.5 + 0.5 * (oriented / denominator))
     volume_alignment = None
     vol_denominator = abs(ce_vol) + abs(pe_vol)
@@ -626,3 +525,83 @@ def _participation_alignments(direction: str, chain: typing.Any):
         other = pe_vol if direction == DIRECTION_CE else ce_vol
         volume_alignment = _clamp01(0.5 + 0.5 * ((side - other) / vol_denominator))
     return oi_alignment, volume_alignment
+
+
+def _option_context(selection: typing.Any | None) -> OptionQualityContext:
+    selected = getattr(selection, "selected", None) if selection is not None else None
+    metrics = getattr(selected, "metrics", None) or {}
+    delta = metrics.get("delta")
+    return OptionQualityContext(
+        spread_percent=metrics.get("spread_percent"),
+        quote_age_seconds=metrics.get("quote_age_seconds"),
+        delta_abs=abs(float(delta)) if delta is not None else None,
+        days_to_expiry=metrics.get("days_to_expiry"),
+    )
+
+
+def build_scoring_contexts(
+    direction: str,
+    snapshot: typing.Any,
+    regime_result: typing.Any,
+    candidates: typing.Sequence[typing.Any],
+    last_close: float | None,
+    assessment: typing.Any | None = None,
+    selection: typing.Any | None = None,
+    strategy_settings: typing.Any | None = None,
+) -> dict[str, typing.Any]:
+    """Derive scoring input contexts from in-memory artifacts (no IO)."""
+    price = snapshot.price
+    volatility = snapshot.volatility
+    chain = snapshot.chain
+
+    regime_available = bool(
+        getattr(regime_result, "regime", "INSUFFICIENT_DATA") not in ("INSUFFICIENT_DATA",)
+    )
+    structure = StructureContext(
+        regime=getattr(regime_result, "regime", None), regime_available=regime_available
+    )
+
+    breakout = BreakoutContext(None)
+    leg = LegContext(None)
+    room = RoomContext(False)
+    mtf = MtfContext(None)
+    if assessment is not None:
+        b = assessment.breakout
+        if b.available:
+            breakout = BreakoutContext(b.quality, b.classification)
+        if assessment.leg.available:
+            leg = LegContext(assessment.leg.maturity)
+        r = assessment.room
+        min_ratio = getattr(strategy_settings, "room_min_ratio", 1.0)
+        full = getattr(strategy_settings, "room_full_credit_ratio", 3.0)
+        if r.available:
+            room = RoomContext(True, r.room_ratio, r.open_room, min_ratio, full)
+        if assessment.mtf.alignment != "INSUFFICIENT_DATA":
+            mtf = MtfContext(assessment.mtf.alignment)
+
+    premium_alignment, premium_count = _premium_alignment(direction, chain)
+    oi_alignment, volume_alignment = _participation_alignments(direction, chain)
+    participation = ParticipationContext(
+        oi_alignment=oi_alignment,
+        volume_alignment=volume_alignment,
+        premium_alignment=premium_alignment,
+        premium_contracts=premium_count,
+    )
+
+    expansion = volatility.get("volatility_expansion") if volatility else None
+    volatility_context = VolatilityContext(
+        expansion_ratio=getattr(expansion, "value", None),
+        expansion_available=bool(getattr(expansion, "available", False)),
+    )
+    return {
+        "direction": direction,
+        "market_context": structure,
+        "breakout_context": breakout,
+        "momentum_features": _momentum_context(direction, price),
+        "leg_context": leg,
+        "room_context": room,
+        "mtf_context": mtf,
+        "option_context": _option_context(selection),
+        "participation_context": participation,
+        "volatility_context": volatility_context,
+    }
