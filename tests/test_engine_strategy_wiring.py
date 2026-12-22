@@ -45,6 +45,8 @@ def test_loop_assesses_candidates_and_never_signals_without_critical_data(
     line = reviews[0]
     assert "CE setup=BREAKOUT_RETEST" in line and "mtf=[INSUFFICIENT_DATA" in line
     assert "critical_missing=" in line and "decision=" in line
+    # the review says WHY there is no contract instead of just reporting missing data
+    assert "contract=NONE" in line and "selection=[" in line
     # No signal and no opportunity: critical inputs are missing.
     assert not any(m.startswith("NIFTY SIGNAL ENGINE\n\nBUY") for m in telegram_outbox)
 

@@ -802,6 +802,7 @@ def run(config: AppConfig) -> int:
         scoring_settings = scoring_settings_from_config(config)
         last_score_summary: tuple[str, ...] = ()
         last_review_state: tuple | None = None
+        last_selection_atm: float | None = None
         last_review_at: dt.datetime | None = None
         option_settings = option_settings_from_config(config)
         last_selection_summary: tuple[str, ...] = ()
@@ -966,13 +967,27 @@ def run(config: AppConfig) -> int:
                 age_lookup=collector.quote_age_seconds,
                 prior_lookup=prior_option_quotes.get,
             )
+            # Strikes are chosen around the LIVE ATM, not the one captured when the
+            # universe was built (possibly hours and hundreds of points ago).
+            selection_atm, atm_is_live = instruments.current_atm_strike(universe, last_close)
+            if selection_atm != last_selection_atm:
+                logger.info(
+                    "Selection ATM %s (universe built at %s, spot %s, live=%s)",
+                    selection_atm, universe.atm_strike, last_close, atm_is_live,
+                )
+                note = instruments.coverage_note(
+                    universe, selection_atm, option_settings.strike_offsets
+                )
+                if note:
+                    logger.warning("Option coverage: %s", note)
+                last_selection_atm = selection_atm
             selection_summaries: list[str] = []
             selections_by_type: dict[str, object] = {}
             for candidate in candidates:
                 selection = select_contract(
                     candidate=candidate,
                     contracts=universe.monitored_contracts,
-                    atm_strike=universe.atm_strike,
+                    atm_strike=selection_atm,
                     strike_interval=universe.strike_interval,
                     active_expiry=universe.expiry,
                     quote_views=quote_views,
@@ -1124,7 +1139,13 @@ def run(config: AppConfig) -> int:
                         if review_score is not None else ""
                     )
                     + f"option_spread={metrics.get('spread_percent')} "
-                    f"quote_age={metrics.get('quote_age_seconds')} decision={decision.state}"
+                    f"quote_age={metrics.get('quote_age_seconds')} "
+                    f"contract={getattr(getattr(review_selection, 'selected', None), 'trading_symbol', 'NONE')} "
+                    + (
+                        "selection=[" + " | ".join(review_selection.reasons[:2])[:300] + "] "
+                        if review_selection is not None and review_selection.selected is None else ""
+                    )
+                    + f"decision={decision.state}"
                     + (
                         f" required_move={decision.plan.required_underlying_move:.1f}"
                         f"({decision.plan.required_move_basis})"

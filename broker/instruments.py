@@ -306,6 +306,38 @@ def build_option_universe(
     )
 
 
+def current_atm_strike(
+    universe: OptionUniverse, spot: float | None
+) -> tuple[float, bool]:
+    """ATM strike for contract selection right now: (strike, from_live_spot).
+
+    The universe's `atm_strike` is the ATM when discovery ran, which can be hours
+    and hundreds of points stale (for example after an overnight start). Contract
+    selection must follow the live spot, otherwise every ITM/OTM offset is
+    measured from a strike the market left long ago. Without a usable spot the
+    discovery-time ATM is returned and the flag is False.
+    """
+    if spot is None or spot <= 0 or universe.strike_interval <= 0:
+        return universe.atm_strike, False
+    return select_atm_strike(float(spot), universe.strike_interval), True
+
+
+def coverage_note(universe: OptionUniverse, atm_strike: float, offsets: typing.Sequence[int]) -> str | None:
+    """Warning text when the live ATM leaves too little monitored strike coverage."""
+    strikes = sorted({c.strike for c in universe.monitored_contracts})
+    if not strikes:
+        return None
+    interval = universe.strike_interval
+    wanted = [atm_strike + o * interval for o in offsets] + [atm_strike - o * interval for o in offsets]
+    missing = [s for s in wanted if s < strikes[0] or s > strikes[-1]]
+    if not missing:
+        return None
+    return (
+        f"live ATM {atm_strike:g} needs strikes {sorted(set(missing))} outside the monitored "
+        f"range {strikes[0]:g}-{strikes[-1]:g}; restart the engine to rebuild the universe"
+    )
+
+
 def _quote_for_key(quotes: dict, instrument_key: str) -> typing.Optional[dict]:
     """Fetch a quote by instrument key, tolerating Upstox key-format drift.
 
