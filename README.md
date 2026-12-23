@@ -1,3 +1,36 @@
+
+Investigate and fix the NIFTY Signal Engine's expired option contract selection bug.
+
+Production evidence (23 Dec 2026):
+Candidate reviews show CE and PE contracts being selected with expiry "22 DEC 26", even though that expiry has already passed.
+
+Live ATM selection is working, but the option universe appears to retain a stale expiry.
+
+Tasks:
+
+1. Trace expiry selection from option-universe creation through "select_contract()".
+2. Identify why the engine retains the expired expiry.
+3. Automatically select the nearest eligible future expiry using the current Upstox instrument master. Do not hardcode expiry dates or weekdays.
+4. Rebuild the option universe and update WebSocket subscriptions whenever the active expiry changes.
+5. Reject expired, invalid or untradable contracts before selection.
+6. Ensure CE and PE use the same valid active expiry.
+7. Add regression tests for stale expiry, expiry-day transitions, holidays, universe refresh and WebSocket resubscription.
+8. Add clear logs for current date, active expiry, universe expiry, available expiries and selected contracts.
+
+Important: Do not weaken or modify strategy scoring, breakout/retest, remaining-room, leg-maturity or timeframe filters. Do not generate artificial signals.
+
+Run tests, back up production code and SQLite, deploy after tests pass, and report the exact root cause and files changed.
+
+
+
+
+
+
+
+
+
+
+
 # NIFTY CE/PE Signal Engine
 
 Python-based NIFTY 50 intraday CE/PE opportunity detector with Telegram
