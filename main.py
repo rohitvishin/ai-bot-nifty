@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from broker import instruments
+from broker.universe_manager import UniverseManager, UniverseRefresh
 from broker.upstox_client import (
     UpstoxApiError,
     UpstoxAuthError,
@@ -80,6 +81,7 @@ from notifications.lifecycle import (
     started_key,
     stopped_key,
 )
+from options.expiry import parse_clock
 from notifications.message_formatter import (
     PlaceholderError,
     build_alert_view,
@@ -168,11 +170,14 @@ def discover(config: AppConfig) -> int:
             # IPs (UDAPI1221). Market-data endpoints are not restricted the
             # same way, so continue; an actually invalid token fails below.
             logger.warning("Profile endpoint unavailable: %s", exc)
+        discovery_now = dt.datetime.now(ZoneInfo(config.trading.timezone))
         universe = instruments.discover_universe(
             client=client,
             index_name=config.monitoring.index_name,
-            as_of=_exchange_today(config),
+            as_of=discovery_now.date(),
             strike_span=config.monitoring.strike_span,
+            now=discovery_now,
+            session_close=parse_clock(config.trading.market_close),
         )
     except UpstoxAuthError as exc:
         logger.error("Upstox authentication failed: %s", exc)
@@ -612,13 +617,36 @@ def run(config: AppConfig) -> int:
     )
     try:
         rest = UpstoxClient(config.upstox.access_token)
+        session_close_time = parse_clock(config.trading.market_close)
+        startup_now = exchange_clock()
         universe = instruments.discover_universe(
             client=rest,
             index_name=config.monitoring.index_name,
-            as_of=_exchange_today(config),
+            as_of=startup_now.date(),
             strike_span=config.monitoring.strike_span,
+            now=startup_now,
+            session_close=session_close_time,
         )
         logger.info("Instrument universe: %s", universe.summary())
+        logger.info(
+            "Expiry selection at startup: date=%s time=%s active_expiry=%s "
+            "available_expiries=%s skipped_expiries=%s",
+            startup_now.date().isoformat(), startup_now.strftime("%H:%M:%S"),
+            universe.expiry.isoformat(),
+            [e.isoformat() for e in universe.available_expiries],
+            {e.isoformat(): why for e, why in universe.skipped_expiries},
+        )
+        universe_manager = UniverseManager(
+            universe,
+            discover=lambda now: instruments.discover_universe(
+                client=rest,
+                index_name=config.monitoring.index_name,
+                as_of=now.date(),
+                strike_span=config.monitoring.strike_span,
+                now=now,
+                session_close=session_close_time,
+            ),
+        )
         keys = [universe.underlying_index.instrument_key] + universe.monitoring_instrument_keys
         metrics_index_key = universe.underlying_index.instrument_key
         five_minute_cache = LatestValue()
@@ -803,6 +831,44 @@ def run(config: AppConfig) -> int:
         last_score_summary: tuple[str, ...] = ()
         last_review_state: tuple | None = None
         last_selection_atm: float | None = None
+        last_expiry_status: tuple | None = None
+        last_suspended_logged: tuple | None = None
+
+        def apply_universe(refresh: UniverseRefresh) -> None:
+            """Adopt a rebuilt universe: subscriptions, candle builders, state."""
+            nonlocal universe, keys, option_keys, prior_option_quotes, last_selection_atm
+            new = refresh.new
+            new_index_key = new.underlying_index.instrument_key
+            new_keys = [new_index_key] + new.monitoring_instrument_keys
+            # Contracts of an ACTIVE opportunity stay subscribed whatever the expiry.
+            protected = sorted(monitor.active_instrument_keys())
+            desired = list(dict.fromkeys(new_keys + protected))
+            added, removed = collector.update_instrument_keys(desired)
+            for key in desired:
+                if key not in builders:
+                    builders[key] = CandleBuilder(
+                        instrument_key=key,
+                        timezone_name=config.trading.timezone,
+                        session_open=config.trading.market_open,
+                        session_close=config.trading.market_close,
+                    )
+            for key in [k for k in builders if k not in desired]:
+                del builders[key]
+            universe = new
+            keys = new_keys
+            option_keys = new.monitoring_instrument_keys
+            prior_option_quotes = {}
+            last_selection_atm = None
+            store.record_data_quality_event(
+                exchange_clock(), "OPTION_UNIVERSE_REBUILT", "INFO",
+                f"expiry {refresh.old.expiry.isoformat()} -> {new.expiry.isoformat()} "
+                f"({refresh.reason}); +{len(added)}/-{len(removed)} subscriptions",
+            )
+            logger.warning(
+                "Subscriptions updated after universe rebuild: +%d / -%d keys, %d protected "
+                "by active opportunities, %d total", len(added), len(removed),
+                len(protected), len(desired),
+            )
         last_review_at: dt.datetime | None = None
         option_settings = option_settings_from_config(config)
         last_selection_summary: tuple[str, ...] = ()
@@ -843,6 +909,22 @@ def run(config: AppConfig) -> int:
                 break
             write_heartbeat(heartbeat_file)
             exchange_now = dt.datetime.now(ZoneInfo(config.trading.timezone))
+            refresh = universe_manager.maintain(exchange_now)
+            if refresh is not None:
+                apply_universe(refresh)
+            universe = universe_manager.universe
+            expiry_tradable = universe_manager.is_tradable(exchange_now)
+            expiry_status = (exchange_now.date(), universe.expiry, expiry_tradable)
+            if expiry_status != last_expiry_status:
+                logger.info(
+                    "Expiry status: date=%s active_expiry=%s universe_expiry=%s tradable=%s "
+                    "available_expiries=%s",
+                    exchange_now.date().isoformat(),
+                    (universe.expected_expiry(exchange_now) or "none known"),
+                    universe.expiry.isoformat(), expiry_tradable,
+                    [e.isoformat() for e in universe.available_expiries],
+                )
+                last_expiry_status = expiry_status
 
             segment_status = collector.segment_status(config.risk.required_segment)
             transition = market_watcher.observe(segment_status, exchange_now)
@@ -972,8 +1054,10 @@ def run(config: AppConfig) -> int:
             selection_atm, atm_is_live = instruments.current_atm_strike(universe, last_close)
             if selection_atm != last_selection_atm:
                 logger.info(
-                    "Selection ATM %s (universe built at %s, spot %s, live=%s)",
+                    "Selection ATM %s (universe built at %s, spot %s, live=%s) "
+                    "date=%s expiry=%s",
                     selection_atm, universe.atm_strike, last_close, atm_is_live,
+                    exchange_now.date().isoformat(), universe.expiry.isoformat(),
                 )
                 note = instruments.coverage_note(
                     universe, selection_atm, option_settings.strike_offsets
@@ -983,7 +1067,17 @@ def run(config: AppConfig) -> int:
                 last_selection_atm = selection_atm
             selection_summaries: list[str] = []
             selections_by_type: dict[str, object] = {}
-            for candidate in candidates:
+            if candidates and not expiry_tradable:
+                suspended = (exchange_now.date(), universe.expiry)
+                if suspended != last_suspended_logged:
+                    logger.error(
+                        "Option selection SUSPENDED: active expiry %s is not tradable at "
+                        "%s and the universe could not be rebuilt yet (%s)",
+                        universe.expiry.isoformat(), exchange_now.isoformat(timespec="seconds"),
+                        universe_manager.last_error or "rebuild pending",
+                    )
+                    last_suspended_logged = suspended
+            for candidate in (candidates if expiry_tradable else ()):
                 selection = select_contract(
                     candidate=candidate,
                     contracts=universe.monitored_contracts,
@@ -1138,7 +1232,8 @@ def run(config: AppConfig) -> int:
                         f"eligible_by_score={review_score.alert_eligible_by_score} "
                         if review_score is not None else ""
                     )
-                    + f"option_spread={metrics.get('spread_percent')} "
+                    + f"expiry={universe.expiry.isoformat()} "
+                    f"option_spread={metrics.get('spread_percent')} "
                     f"quote_age={metrics.get('quote_age_seconds')} "
                     f"contract={getattr(getattr(review_selection, 'selected', None), 'trading_symbol', 'NONE')} "
                     + (

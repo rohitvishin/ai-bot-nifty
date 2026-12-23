@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, ".")
 
 from broker import instruments
+from options.expiry import parse_clock
 from broker.upstox_client import UpstoxClient
 from config import ConfigError, load_config
 from data.candle_builder import CandleBuilder
@@ -84,11 +85,14 @@ def main() -> int:
 
     rest = UpstoxClient(config.upstox.access_token)
     try:
+        discovery_now = dt.datetime.now(ZoneInfo(config.trading.timezone))
         universe = instruments.discover_universe(
             client=rest,
             index_name=config.monitoring.index_name,
-            as_of=dt.datetime.now(ZoneInfo(config.trading.timezone)).date(),
+            as_of=discovery_now.date(),
             strike_span=config.monitoring.strike_span,
+            now=discovery_now,
+            session_close=parse_clock(config.trading.market_close),
         )
     except Exception as exc:
         print(f"Instrument discovery failed: {exc}", file=sys.stderr)

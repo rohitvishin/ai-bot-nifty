@@ -9,8 +9,12 @@ Phase 1 rules honoured here:
   must be consistent across contracts or discovery fails explicitly.
 - The ATM strike is derived from the live index LTP and the inferred strike
   interval.
-- Active expiry is the earliest contract expiry on/after the current exchange
-  date, which also implements expiry rollover across sessions.
+- Active expiry is the nearest TRADABLE expiry in the current instrument master:
+  a future date, or today's date only while the session is still open. An
+  expiry is never chosen by calendar date alone (an engine started after the
+  15:30 expiry must not keep that expiry), nothing here assumes weekdays or
+  fixed dates (holiday-shifted expiries are just other dates in the master),
+  and the chosen expiry must offer both CE and PE contracts.
 - Malformed contract rows are counted and skipped; identifiers are never
   guessed. If no valid contracts remain, discovery fails with a readable
   error.
@@ -24,9 +28,11 @@ from collections import Counter
 from dataclasses import dataclass
 
 from broker.upstox_client import UpstoxClient
+from options.expiry import DEFAULT_SESSION_CLOSE, expiry_is_tradable, parse_clock  # noqa: F401
 
 CE = "CE"
 PE = "PE"
+DERIVATIVES_SEGMENT = "NSE_FO"
 
 
 class InstrumentResolutionError(Exception):
@@ -58,6 +64,18 @@ class OptionContract:
     minimum_lot: typing.Optional[int]
 
 
+def tradable_expiries(
+    expiry_values: typing.Iterable[typing.Any],
+    now: dt.datetime,
+    session_close: dt.time = DEFAULT_SESSION_CLOSE,
+) -> list[dt.date]:
+    """Sorted distinct expiries that are still tradable at `now`."""
+    parsed = {
+        _parse_date(value, "expiry") for value in expiry_values if value is not None
+    }
+    return sorted(e for e in parsed if expiry_is_tradable(e, now, session_close))
+
+
 @dataclass(frozen=True)
 class OptionUniverse:
     underlying_index: IndexInstrument
@@ -68,6 +86,28 @@ class OptionUniverse:
     monitored_contracts: typing.Tuple[OptionContract, ...]
     contracts_at_expiry: int
     malformed_rows_skipped: int
+    # Tradable expiries in the instrument master when the universe was built
+    # (nearest first), the build time and the session close used to judge them.
+    available_expiries: typing.Tuple[dt.date, ...] = ()
+    built_at: typing.Optional[dt.datetime] = None
+    session_close: dt.time = DEFAULT_SESSION_CLOSE
+    skipped_expiries: typing.Tuple[typing.Tuple[dt.date, str], ...] = ()
+
+    def is_tradable(self, now: dt.datetime) -> bool:
+        return expiry_is_tradable(self.expiry, now, self.session_close)
+
+    def expected_expiry(self, now: dt.datetime) -> typing.Optional[dt.date]:
+        """Nearest still-tradable expiry known to this universe, if any.
+
+        None means the known expiries are exhausted and the instrument master
+        must be read again. Expiries this build skipped (e.g. no PE side) stay
+        skipped.
+        """
+        skipped = {expiry for expiry, _ in self.skipped_expiries}
+        for expiry in self.available_expiries:
+            if expiry not in skipped and expiry_is_tradable(expiry, now, self.session_close):
+                return expiry
+        return None
 
     def contracts_of_type(self, option_type: str) -> list[OptionContract]:
         return [c for c in self.monitored_contracts if c.option_type == option_type]
@@ -82,6 +122,9 @@ class OptionUniverse:
             "index_key": self.underlying_index.instrument_key,
             "index_symbol": self.underlying_index.trading_symbol,
             "expiry": self.expiry.isoformat(),
+            "available_expiries": [e.isoformat() for e in self.available_expiries],
+            "skipped_expiries": {e.isoformat(): why for e, why in self.skipped_expiries},
+            "built_at": self.built_at.isoformat() if self.built_at else None,
             "strike_interval": self.strike_interval,
             "lot_size": self.lot_size,
             "atm_strike": self.atm_strike,
@@ -122,6 +165,9 @@ def _parse_positive_number(value: typing.Any, field: str) -> float:
 
 
 def _parse_option_contract(row: dict) -> OptionContract:
+    segment = row.get("segment")
+    if segment is not None and str(segment) != DERIVATIVES_SEGMENT:
+        raise InstrumentDataError(f"unexpected segment {segment!r} for an option contract")
     option_type = str(_require(row, "instrument_type"))
     if option_type not in (CE, PE):
         raise InstrumentDataError(f"unexpected option type {option_type!r}")
@@ -185,9 +231,25 @@ def resolve_index(client: UpstoxClient, index_name: str) -> IndexInstrument:
 
 
 def resolve_active_expiry(
-    expiry_values: typing.Iterable[typing.Any], as_of: dt.date
+    expiry_values: typing.Iterable[typing.Any],
+    as_of: dt.date,
+    now: typing.Optional[dt.datetime] = None,
+    session_close: dt.time = DEFAULT_SESSION_CLOSE,
 ) -> dt.date:
-    """Earliest expiry on/after `as_of`; implements expiry rollover."""
+    """Nearest tradable expiry; implements expiry rollover.
+
+    With `now`, an expiry is eligible while it is in the future or is today's
+    and the session is still open. Without it (legacy callers) only the date is
+    compared: earliest expiry on/after `as_of`.
+    """
+    if now is not None:
+        eligible = tradable_expiries(expiry_values, now, session_close)
+        if not eligible:
+            raise InstrumentDataError(
+                f"all option contracts are expired as of {now.isoformat()}; "
+                "no tradable expiry available from instrument metadata"
+            )
+        return eligible[0]
     expiries = sorted(
         {
             _parse_date(value, "expiry")
@@ -239,10 +301,18 @@ def build_option_universe(
     as_of: dt.date,
     strike_span: int,
     expiry: dt.date | None = None,
+    now: dt.datetime | None = None,
+    session_close: dt.time = DEFAULT_SESSION_CLOSE,
 ) -> OptionUniverse:
-    """Build the ATM-centred monitoring universe for CE and PE contracts."""
-    rows = client.get_option_contracts(index.instrument_key)
+    """Build the ATM-centred monitoring universe for CE and PE contracts.
 
+    The expiry is the nearest tradable one in the instrument master (see
+    `expiry_is_tradable`; with no `now` only the date is compared). An expiry
+    that lacks CE or PE contracts, or has none inside the strike span, is
+    skipped with the reason recorded; data inconsistencies such as differing
+    lot sizes still fail loudly instead of silently moving to another expiry.
+    """
+    rows = client.get_option_contracts(index.instrument_key)
     parsed: list[OptionContract] = []
     skipped = 0
     for row in rows:
@@ -250,59 +320,88 @@ def build_option_universe(
             parsed.append(_parse_option_contract(row))
         except InstrumentDataError:
             skipped += 1
-
     if not parsed:
         raise InstrumentDataError(
             "option contract response contained no valid contract rows; "
             f"{len(rows)} rows were received and all failed validation"
         )
 
-    active_expiry = expiry or resolve_active_expiry(
-        (row.get("expiry") for row in rows), as_of
-    )
-    at_expiry = [c for c in parsed if c.expiry == active_expiry]
-    if not at_expiry:
+    if expiry is not None:
+        candidates = [expiry]
+        available: list[dt.date] = [expiry]
+    elif now is not None:
+        available = tradable_expiries((c.expiry for c in parsed), now, session_close)
+        candidates = list(available)
+    else:
+        available = sorted({c.expiry for c in parsed if c.expiry >= as_of})
+        candidates = list(available)
+    if not candidates:
+        stamp = now.isoformat() if now is not None else as_of.isoformat()
         raise InstrumentDataError(
-            f"no valid contracts resolved for active expiry "
-            f"{active_expiry.isoformat()}"
+            f"all option contracts are expired as of {stamp}; "
+            "no tradable expiry available from instrument metadata"
         )
 
-    strike_interval = infer_strike_interval(c.strike for c in at_expiry)
-
-    lot_sizes = sorted({c.lot_size for c in at_expiry})
-    if len(lot_sizes) != 1:
-        raise InstrumentDataError(
-            "inconsistent lot sizes across option contracts: "
-            f"{lot_sizes}; refusing to guess"
+    skipped_expiries: list[tuple[dt.date, str]] = []
+    for candidate in candidates:
+        at_expiry = [c for c in parsed if c.expiry == candidate]
+        if not at_expiry:
+            raise InstrumentDataError(
+                f"no valid contracts resolved for active expiry "
+                f"{candidate.isoformat()}"
+            )
+        sides = {c.option_type for c in at_expiry}
+        if not {CE, PE} <= sides:
+            skipped_expiries.append(
+                (candidate, f"missing {'/'.join(sorted({CE, PE} - sides))} contracts")
+            )
+            continue
+        strike_interval = infer_strike_interval(c.strike for c in at_expiry)
+        lot_sizes = sorted({c.lot_size for c in at_expiry})
+        if len(lot_sizes) != 1:
+            raise InstrumentDataError(
+                "inconsistent lot sizes across option contracts: "
+                f"{lot_sizes}; refusing to guess"
+            )
+        lot_size = lot_sizes[0]
+        atm_strike = select_atm_strike(index_ltp, strike_interval)
+        span_distance = strike_span * strike_interval
+        monitored = tuple(
+            sorted(
+                (
+                    c
+                    for c in at_expiry
+                    if abs(c.strike - atm_strike) <= span_distance + 1e-6
+                ),
+                key=lambda c: (c.strike, c.option_type),
+            )
         )
-    lot_size = lot_sizes[0]
-
-    atm_strike = select_atm_strike(index_ltp, strike_interval)
-    span_distance = strike_span * strike_interval
-    monitored = tuple(
-        sorted(
-            (
-                c
-                for c in at_expiry
-                if abs(c.strike - atm_strike) <= span_distance + 1e-6
-            ),
-            key=lambda c: (c.strike, c.option_type),
+        if not monitored:
+            raise InstrumentDataError(
+                "no option contracts found within the configured ATM strike span"
+            )
+        if not {c.option_type for c in monitored} >= {CE, PE}:
+            skipped_expiries.append(
+                (candidate, "CE or PE has no contracts inside the strike span")
+            )
+            continue
+        return OptionUniverse(
+            underlying_index=index,
+            expiry=candidate,
+            strike_interval=strike_interval,
+            lot_size=lot_size,
+            atm_strike=atm_strike,
+            monitored_contracts=monitored,
+            contracts_at_expiry=len(at_expiry),
+            malformed_rows_skipped=skipped,
+            available_expiries=tuple(available),
+            built_at=now,
+            session_close=session_close,
+            skipped_expiries=tuple(skipped_expiries),
         )
-    )
-    if not monitored:
-        raise InstrumentDataError(
-            "no option contracts found within the configured ATM strike span"
-        )
-
-    return OptionUniverse(
-        underlying_index=index,
-        expiry=active_expiry,
-        strike_interval=strike_interval,
-        lot_size=lot_size,
-        atm_strike=atm_strike,
-        monitored_contracts=monitored,
-        contracts_at_expiry=len(at_expiry),
-        malformed_rows_skipped=skipped,
+    reasons = "; ".join(f"{e.isoformat()}: {why}" for e, why in skipped_expiries)
+    raise InstrumentDataError(
+        f"no tradable expiry offers both CE and PE contracts ({reasons})"
     )
 
 
@@ -359,6 +458,8 @@ def discover_universe(
     index_name: str,
     as_of: dt.date,
     strike_span: int,
+    now: dt.datetime | None = None,
+    session_close: dt.time = DEFAULT_SESSION_CLOSE,
 ) -> OptionUniverse:
     """End-to-end discovery: index -> LTP -> active expiry -> monitoring set."""
     index = resolve_index(client, index_name)
@@ -375,4 +476,6 @@ def discover_universe(
         index_ltp=float(quote["last_price"]),
         as_of=as_of,
         strike_span=strike_span,
+        now=now,
+        session_close=session_close,
     )

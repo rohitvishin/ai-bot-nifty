@@ -382,12 +382,20 @@ class FakeUniverse:
     underlying_index = _Index()
     monitoring_instrument_keys = ["NSE_FO|1"]
     monitored_contracts = ()
-    expiry = None
+    expiry = dt.date.today() + dt.timedelta(days=7)
+    available_expiries = ()
+    skipped_expiries = ()
     atm_strike = 26000.0
     strike_interval = 50.0
 
     def summary(self):
         return {}
+
+    def is_tradable(self, now):
+        return True
+
+    def expected_expiry(self, now):
+        return self.expiry
 
 
 class FakeFeed:
@@ -396,12 +404,17 @@ class FakeFeed:
     def __init__(self):
         self.statuses: dict[str, str] = {}
         self.state = "CONNECTED"
+        self.updates: list[list[str]] = []
 
     def run(self, stop):
         stop.wait()  # alive until shutdown, like the real feed thread
 
     def attach_observer(self, callback):
         pass
+
+    def update_instrument_keys(self, keys):
+        self.updates.append(list(keys))
+        return [], []
 
     def note_market_statuses(self, statuses):
         self.statuses.update(statuses)

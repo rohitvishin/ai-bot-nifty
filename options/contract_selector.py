@@ -23,6 +23,8 @@ import datetime as dt
 import typing
 from dataclasses import dataclass, field
 
+from options.expiry import expiry_is_tradable, parse_clock
+
 from options.option_evaluator import (
     ContractAssessment,
     ContractQuoteView,
@@ -99,10 +101,26 @@ def select_contract(
             reasons=("setup candidate has expired; contract selection refused",),
         )
 
+    if not expiry_is_tradable(active_expiry, exchange_now, parse_clock(settings.market_close)):
+        return ContractSelection(
+            setup_candidate_id=candidate.candidate_id,
+            setup_direction=direction,
+            option_type=option_type,
+            selected=None,
+            reasons=(
+                f"active expiry {active_expiry.isoformat()} is not tradable at "
+                f"{exchange_now.isoformat(timespec='seconds')}; the option universe "
+                "must be rebuilt, no contract is considered",
+            ),
+        )
+    # CE and PE are always drawn from the same active expiry, and a row without a
+    # usable instrument key can never be selected.
     by_strike: dict[float, typing.Any] = {
         float(contract.strike): contract
         for contract in contracts
-        if contract.option_type == option_type and contract.expiry == active_expiry
+        if contract.option_type == option_type
+        and contract.expiry == active_expiry
+        and getattr(contract, "instrument_key", None)
     }
     assessments: list[tuple[int, ContractAssessment]] = []
     unresolved: list[int] = []

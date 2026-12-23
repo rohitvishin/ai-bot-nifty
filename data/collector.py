@@ -32,6 +32,7 @@ from broker.websocket_client import (
     WebsocketsFeedSocket,
     authorize_feed_url,
     build_subscription_message,
+    build_unsubscription_message,
     chunk_keys,
 )
 from data.feed_window import in_window
@@ -91,6 +92,11 @@ class MarketDataCollector:
         self._state = CollectorState.DISCONNECTED
         self._connected_since: dt.datetime | None = None
         self._expected_keys: set[str] = set(self._keys)
+        # Subscription changes requested while connected; applied by the recv
+        # loop (which owns the socket). A reconnect subscribes to the full
+        # current key set, so anything still pending then is discarded.
+        self._pending_subscribe: list[str] = []
+        self._pending_unsubscribe: list[str] = []
         self._verified_keys: set[str] = set()
         self._connection_verified_keys: set[str] = set()
         self._quotes: dict[str, Quote] = {}
@@ -209,6 +215,55 @@ class MarketDataCollector:
                     # A faulty consumer must never kill the feed thread.
                     with self._lock:
                         self._stats["observer_errors"] += 1
+
+    def instrument_keys(self) -> list[str]:
+        """The instrument keys the feed is (or will be) subscribed to."""
+        with self._lock:
+            return list(self._keys)
+
+    def update_instrument_keys(self, instrument_keys: list[str]) -> tuple[list[str], list[str]]:
+        """Change the subscription set; returns (added, removed) keys.
+
+        Safe to call from any thread. While connected, the recv loop sends the
+        unsub/sub messages within about one receive timeout; while paused or
+        reconnecting nothing is sent, the next connection simply subscribes to
+        the new set. Quotes of removed keys are dropped so they cannot show up
+        as stale instruments or be mistaken for live prices.
+        """
+        new_keys = list(dict.fromkeys(instrument_keys))
+        if not new_keys:
+            raise ValueError("collector requires at least one instrument key")
+        new_set = set(new_keys)
+        with self._lock:
+            old_set = set(self._keys)
+            added = [key for key in new_keys if key not in old_set]
+            removed = [key for key in self._keys if key not in new_set]
+            self._keys = new_keys
+            self._expected_keys = new_set
+            self._verified_keys &= new_set
+            self._connection_verified_keys &= new_set
+            for key in removed:
+                self._quotes.pop(key, None)
+                self._last_update.pop(key, None)
+            if self._state == CollectorState.CONNECTED:
+                self._pending_unsubscribe = [
+                    key for key in dict.fromkeys(self._pending_unsubscribe + removed)
+                    if key not in new_set
+                ]
+                self._pending_subscribe = [
+                    key for key in dict.fromkeys(self._pending_subscribe + added)
+                    if key in new_set
+                ]
+                # a key removed then re-added before being sent needs no message
+                self._pending_unsubscribe = [
+                    key for key in self._pending_unsubscribe if key not in new_set
+                ]
+        if added or removed:
+            logger.info(
+                "Feed subscriptions updated: +%d / -%d keys (now %d)",
+                len(added), len(removed), len(new_keys),
+            )
+        return added, removed
 
     def note_market_statuses(self, statuses: dict[str, str]) -> None:
         with self._lock:
@@ -340,7 +395,22 @@ class MarketDataCollector:
             await self._sleep(min(self._reconnect_base * (2 ** attempt), 30.0))
         self._set_state(CollectorState.STOPPED)
 
+    async def _sync_subscriptions(self, socket: typing.Any) -> None:
+        """Send queued unsub/sub changes on the live socket."""
+        with self._lock:
+            unsub, sub = self._pending_unsubscribe, self._pending_subscribe
+            self._pending_unsubscribe, self._pending_subscribe = [], []
+        for chunk in chunk_keys(unsub, self._chunk_size) if unsub else []:
+            await socket.send(build_unsubscription_message(self._guid_factory(), chunk))
+        for chunk in chunk_keys(sub, self._chunk_size) if sub else []:
+            await socket.send(
+                build_subscription_message(self._guid_factory(), self._mode, chunk)
+            )
+
     async def _subscribe(self, socket: typing.Any) -> None:
+        with self._lock:
+            # the full current set is sent below; queued deltas are redundant
+            self._pending_unsubscribe, self._pending_subscribe = [], []
         for chunk in chunk_keys(self._keys, self._chunk_size):
             message = build_subscription_message(
                 self._guid_factory(), self._mode, chunk
@@ -353,6 +423,8 @@ class MarketDataCollector:
         while not _stop_requested(stop_event):
             if self._paused_now():
                 return
+            if self._pending_subscribe or self._pending_unsubscribe:
+                await self._sync_subscriptions(socket)
             try:
                 raw = await asyncio.wait_for(
                     socket.recv(), timeout=self._recv_timeout

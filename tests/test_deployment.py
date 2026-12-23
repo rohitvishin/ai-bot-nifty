@@ -3,6 +3,7 @@ failures and static guards on the Docker files (no Docker needed)."""
 
 from __future__ import annotations
 
+import datetime
 import os
 import pathlib
 import signal
@@ -236,12 +237,20 @@ def test_engine_exits_for_restart_when_the_feed_thread_is_gone(
         underlying_index = FakeIndex()
         monitoring_instrument_keys = ["NSE_FO|1"]
         monitored_contracts = ()
-        expiry = None
+        expiry = datetime.date.today() + datetime.timedelta(days=7)
+        available_expiries = ()
+        skipped_expiries = ()
         atm_strike = 26000.0
         strike_interval = 50.0
 
         def summary(self):
             return {}
+
+        def is_tradable(self, now):
+            return True
+
+        def expected_expiry(self, now):
+            return self.expiry
 
     class DeadFeed:
         def run(self, stop):  # returns at once: the thread is dead

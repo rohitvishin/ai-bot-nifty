@@ -102,6 +102,22 @@ def build_subscription_message(
     return json.dumps(payload).encode("utf-8")
 
 
+def build_unsubscription_message(
+    guid: str, instrument_keys: typing.Sequence[str]
+) -> bytes:
+    """Serialize an unsubscribe request ("unsub" method of the v3 feed)."""
+    if not instrument_keys:
+        raise ValueError("unsubscription message requires instrument keys")
+    import json
+
+    payload = {
+        "guid": guid,
+        "method": "unsub",
+        "data": {"instrumentKeys": list(instrument_keys)},
+    }
+    return json.dumps(payload).encode("utf-8")
+
+
 def chunk_keys(
     instrument_keys: typing.Sequence[str], chunk_size: int
 ) -> list[list[str]]:

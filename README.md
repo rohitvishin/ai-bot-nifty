@@ -60,6 +60,29 @@ or an explicit LTP fallback) are stored. MAE/MFE of the underlying and the premi
 are stored in `opportunity_excursions`; strategy context and option-quote facts in
 `opportunity_context` (schema v5, additive migration; a `.bak-v4` copy is taken).
 
+## Option expiry and universe refresh
+
+The active expiry is the nearest **tradable** expiry in the current Upstox instrument
+master: a future date, or today's date only until the session close (`MARKET_CLOSE`).
+Dates and weekdays are never hardcoded, so holiday-shifted and irregular expiries just
+follow the master. The chosen expiry must offer both CE and PE contracts (otherwise it
+is skipped and the reason logged); rows with a wrong segment, missing key, bad lot size,
+strike or date are dropped.
+
+`broker/universe_manager.py` re-reads the master and rebuilds the universe whenever the
+active expiry stops being the nearest tradable one (for example at the expiring
+session's close). The collector then unsubscribes the old contracts and subscribes the
+new ones on the live feed (`MarketDataCollector.update_instrument_keys`); contracts of an
+ACTIVE opportunity stay subscribed. If a rebuild fails the old universe is kept but
+reported untradable: option selection is suspended (log `Option selection SUSPENDED`),
+the risk layer vetoes any signal on an expired expiry, and the rebuild is retried every
+60 seconds.
+
+Logs to watch: `Expiry selection at startup`, `Expiry status` (date, active expiry,
+universe expiry, available expiries), `Option universe rebuilt`, `Subscriptions updated
+after universe rebuild`, `Selection ATM ... expiry=`, and `expiry=` / `contract=` in
+`Candidate review`.
+
 ## Non-negotiable rules (summary)
 
 - Decision-support and alerting only; never places, modifies or cancels orders.

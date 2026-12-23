@@ -32,6 +32,8 @@ import datetime as dt
 import typing
 from dataclasses import dataclass, field
 
+from options.expiry import expiry_is_tradable, parse_clock
+
 
 @dataclass(frozen=True)
 class OptionSettings:
@@ -216,8 +218,13 @@ def evaluate_contract(
         passes.append("within trading hours with sufficient time to close")
 
     today = exchange_now.date()
-    if contract.expiry < today:
-        fails.append(f"contract expired on {contract.expiry.isoformat()}")
+    if not expiry_is_tradable(contract.expiry, exchange_now, parse_clock(settings.market_close)):
+        fails.append(
+            f"contract expired on {contract.expiry.isoformat()}"
+            if contract.expiry < today
+            else f"contract expiring today ({contract.expiry.isoformat()}) stopped "
+            f"trading at the {settings.market_close} close"
+        )
     else:
         days_to_expiry = (contract.expiry - today).days
         metrics["days_to_expiry"] = days_to_expiry

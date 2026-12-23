@@ -35,6 +35,7 @@ import typing
 from dataclasses import dataclass, field
 
 from intelligence.market_structure import underlying_move_for_premium_gain
+from options.expiry import expiry_is_tradable, parse_clock
 
 STATE_BUY_CE = "BUY_CE"
 STATE_BUY_PE = "BUY_PE"
@@ -267,6 +268,27 @@ def decide(
         vetoes.append(
             f"daily trade limit reached: {trades_today} of "
             f"{settings.max_daily_trades} used"
+        )
+
+    # Defence in depth: the universe manager keeps the active expiry current, but
+    # no signal may ever be built on an expiry that has stopped trading.
+    gates["expiry_tradable"] = expiry_is_tradable(
+        inputs.active_expiry, now, parse_clock(settings.market_close)
+    )
+    if not gates["expiry_tradable"]:
+        vetoes.append(
+            f"active option expiry {inputs.active_expiry.isoformat()} is no longer "
+            "tradable; the option universe must be rebuilt"
+        )
+    chosen_expiries = {
+        getattr(getattr(selection, "selected", None), "expiry", None)
+        for selection in inputs.selections.values()
+    } - {None}
+    gates["ce_pe_same_expiry"] = len(chosen_expiries) <= 1
+    if not gates["ce_pe_same_expiry"]:
+        vetoes.append(
+            "CE and PE selections use different expiries "
+            f"({sorted(e.isoformat() for e in chosen_expiries)}); refusing to trade"
         )
 
     if vetoes:

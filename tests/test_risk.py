@@ -132,6 +132,7 @@ def test_all_checks_passing_yields_buy_ce_with_complete_plan():
     assert decision.gates == {
         "data_quality": True, "market_segment_open": True,
         "trading_hours": True, "daily_limit": True,
+        "expiry_tradable": True, "ce_pe_same_expiry": True,
     }
 
 
