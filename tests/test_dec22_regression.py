@@ -16,6 +16,7 @@ What this pins down:
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import pathlib
@@ -80,6 +81,7 @@ SEEDS.seed("5m", candles(FIXTURE["seed5"], 5), "fixture",
 SEEDS.seed("15m", candles(FIXTURE["seed15"], 15), "fixture")
 SETUP_ENGINE = DirectionalSetupEngine(setup_thresholds_from_config(CONFIG))
 STRATEGY = strategy_settings_from_config(CONFIG)
+PLAIN = dataclasses.replace(STRATEGY, leg_max_retracement=0.0)  # pre-fix leg start: a retest restarts the leg
 
 
 @dataclass(frozen=True)
@@ -92,9 +94,10 @@ class Step:
     spot: float
     candidates: list
     assessments: dict
+    strategy: object = None
 
 
-def replay(hhmm: str) -> Step:
+def replay(hhmm: str, strategy=STRATEGY) -> Step:
     hour, minute = (int(x) for x in hhmm.split(":"))
     now = dt.datetime(2026, 12, 22, hour, minute, 5, tzinfo=ZONE)
     done = [c for c in M1 if c.start + MINUTE <= now]
@@ -107,15 +110,15 @@ def replay(hhmm: str) -> Step:
     ema20 = float(price["ema20"].value)
     live5 = [c for c in M5 if c.start + 5 * MINUTE <= now]
     live15 = [c for c in M15 if c.start + 15 * MINUTE <= now]
-    ctx = build_market_context(SEEDS, live5, live15, done, atr, now, STRATEGY, "09:15")
+    ctx = build_market_context(SEEDS, live5, live15, done, atr, now, strategy, "09:15")
     spot = float(done[-1].close)
     candidates = SETUP_ENGINE.evaluate(done, None, now)
     assessments = {}
     for candidate in candidates:
         option_type = "CE" if candidate.direction == "BULLISH" else "PE"
         assessments.setdefault(option_type, assess_candidate(
-            option_type, candidate, ctx, spot, atr, ema20, done, None, now, dt.time(9, 15), STRATEGY))
-    return Step(now, done, price, volatility, regime, spot, candidates, assessments)
+            option_type, candidate, ctx, spot, atr, ema20, done, None, now, dt.time(9, 15), strategy))
+    return Step(now, done, price, volatility, regime, spot, candidates, assessments, strategy)
 
 
 def contract(name: str):
@@ -175,7 +178,7 @@ def decision_for(step: Step, selection):
                 direction, snapshot, step.regime, step.candidates, step.spot,
                 assessment=step.assessments.get(direction),
                 selection=selection if direction == "PE" else None,
-                strategy_settings=STRATEGY,
+                strategy_settings=step.strategy,
             ))
     decision = decide(
         RiskInputs(
@@ -203,8 +206,17 @@ def test_clean_bearish_setups_pass_every_strategy_gate_on_the_real_day(hhmm):
     assert step.candidates and step.candidates[0].direction == "BEARISH"
     assert assessment.mtf.permitted and assessment.mtf.alignment in ("STRONG", "PARTIAL")
     assert not assessment.hard_rejects and not assessment.critical_missing
-    assert assessment.leg.maturity in ("FRESH", "DEVELOPING")
+    # the move that had already happened is 40-60 points; the retest no longer restarts the leg
+    assert assessment.leg.maturity == "MATURE" and assessment.leg.leg_move_points >= 40.0
     assert assessment.room.available and assessment.room.room_ratio >= 1.0
+
+
+@pytest.mark.parametrize("hhmm", ["11:25", "12:17", "14:23"])
+def test_plain_zigzag_called_these_same_windows_fresh_or_developing(hhmm):
+    """Documents the pre-fix reading (leg 'started' at the retest low)."""
+    leg = replay(hhmm, PLAIN).assessments["PE"].leg
+    assert leg.maturity in ("FRESH", "DEVELOPING")
+    assert leg.leg_move_points < 15.0
 
 
 @pytest.mark.parametrize("hhmm", ["11:13", "12:22"])
@@ -241,7 +253,7 @@ def test_deep_itm_strikes_carry_almost_no_time_value_in_the_real_data():
 
 
 def test_live_atm_anchor_selects_a_liquid_contract_and_the_signal_is_eligible():
-    step = replay("14:23")
+    step = replay("14:23", PLAIN)
     atm, names = live_strikes(step.spot)
     assert atm == 25350.0                              # spot ~25,352 -> ATM 25,350
     selection = selection_for(step, atm, names)
@@ -262,7 +274,7 @@ def test_live_atm_anchor_selects_a_liquid_contract_and_the_signal_is_eligible():
     ("11:25", "reward/risk"),
 ])
 def test_earlier_clean_windows_are_stopped_by_later_gates_not_by_the_selection(hhmm, expected):
-    step = replay(hhmm)
+    step = replay(hhmm, PLAIN)
     atm, names = live_strikes(step.spot)
     selection = selection_for(step, atm, names)
     assert selection.selected is not None             # a valid contract existed
@@ -292,3 +304,17 @@ def test_coverage_note_warns_when_the_live_atm_leaves_the_monitored_strikes():
     note = coverage_note(universe, 24800.0, (0, 1))  # needs 24750, below the range
     assert note and "outside the monitored range" in note and "restart" in note
     assert coverage_note(SimpleNamespace(monitored_contracts=(), strike_interval=50.0), 25000.0, (0, 1)) is None
+
+
+@pytest.mark.parametrize("hhmm", ["11:25", "12:17", "14:23", "14:25"])
+def test_with_the_retracement_leg_start_clean_windows_still_select_a_contract_but_score_fair(hhmm):
+    """MATURE legs carry a score penalty: the setup is no longer alert-grade, and nothing is vetoed."""
+    step = replay(hhmm)
+    atm, names = live_strikes(step.spot)
+    selection = selection_for(step, atm, names)
+    assert selection.selected is not None
+    decision, scores = decision_for(step, selection)
+    assert not scores["PE"].critical_missing
+    assert decision.state == "WAIT" and not decision.veto_reasons
+    assert "does not reach the alert threshold" in " ".join(decision.wait_reasons)
+    assert 60.0 <= scores["PE"].normalized_score < 75.0

@@ -24,6 +24,14 @@ Market leg (zigzag with an ATR-scaled reversal threshold):
   starts at the running extreme (a leg from the open); otherwise history is
   incomplete (for example after a mid-session restart) and every leg field
   is None.
+  Pullbacks inside the leg do not end it. The zigzag above would end a
+  breakout/retest leg at the retest low (the retest is itself a reversal of
+  at least R), so the leg of a breakout setup would be measured from the
+  retest and almost always look FRESH. After the start is found, it is moved
+  back to the previous swing low whenever the swing into the start is only a
+  pullback: the start is a higher low and the pullback retraced at most
+  LEG_MAX_RETRACEMENT (0.5) of the preceding advance. Bearish mirrors this.
+  The merge repeats; a deeper retracement, or a lower low, ends the leg.
   leg_direction is the signal's direction; leg_move_points = spot - L
   (bullish) or H - spot (bearish); leg_move_atr = leg_move_points / ATR.
 EMA20 distance: spot - EMA20 (bullish) or EMA20 - spot (bearish); _atr = / ATR.
@@ -69,6 +77,7 @@ from intelligence.market_regime import (
 
 METRICS_VERSION = 1
 LEG_REVERSAL_ATR_MULTIPLE = 1.5
+LEG_MAX_RETRACEMENT = 0.5  # pullback up to this fraction of the prior swing stays inside the leg
 FIVE_MINUTE_MIN_CANDLES = 20  # EMA20 needs 20 closes; 100 minutes of 5m data
 MINUTE = dt.timedelta(minutes=1)
 BULLISH = "BULLISH"
@@ -91,14 +100,113 @@ def _signed(value: float, reference: float, bullish: bool) -> float:
     return value - reference if bullish else reference - value
 
 
+Bar = tuple[dt.datetime, float, float]  # (start, high, low) in direction-signed prices
+
+
+def _walk_back(bars: typing.Sequence[Bar], threshold: float) -> tuple[dt.datetime, float, bool] | None:
+    """The plain reversal walk on bars signed so the leg is bullish.
+    Returns (time, price, confirmed): `confirmed` is False when the walk reached
+    the first bar without finding a reversal of `threshold`."""
+    extreme: tuple[dt.datetime, float] | None = None
+    for start, high, low in reversed(bars):
+        if extreme is not None and high >= extreme[1] + threshold:
+            return extreme[0], extreme[1], True
+        if extreme is None or low < extreme[1]:
+            extreme = (start, low)
+    if extreme is None:
+        return None
+    return extreme[0], extreme[1], False
+
+
+def _swing_pivots(
+    bars: typing.Sequence[Bar], threshold: float
+) -> list[tuple[dt.datetime, float, str]]:
+    """Alternating zigzag pivots (time, price, "H"/"L") over signed bars.
+    A swing needs two different bars; the final pivot is the running extreme."""
+    hi = lo = None
+    state: str | None = None
+    ext: tuple[dt.datetime, float] | None = None
+    pivots: list[tuple[dt.datetime, float, str]] = []
+    for start, high, low in bars:
+        if state is None:
+            if hi is None or high > hi[1]:
+                hi = (start, high)
+            if lo is None or low < lo[1]:
+                lo = (start, low)
+            if hi[0] != lo[0] and hi[1] - lo[1] >= threshold:
+                if hi[0] > lo[0]:
+                    pivots.append((lo[0], lo[1], "L"))
+                    state, ext = "up", hi
+                else:
+                    pivots.append((hi[0], hi[1], "H"))
+                    state, ext = "down", lo
+        elif state == "up":
+            if high > ext[1]:
+                ext = (start, high)
+            elif ext[1] - low >= threshold:
+                pivots.append((ext[0], ext[1], "H"))
+                state, ext = "down", (start, low)
+        else:
+            if low < ext[1]:
+                ext = (start, low)
+            elif high - ext[1] >= threshold:
+                pivots.append((ext[0], ext[1], "L"))
+                state, ext = "up", (start, high)
+    if state is not None:
+        pivots.append((ext[0], ext[1], "H" if state == "up" else "L"))
+    return pivots
+
+
+def _merge_pullbacks(
+    bars: typing.Sequence[Bar],
+    start: tuple[dt.datetime, float],
+    threshold: float,
+    max_retracement: float,
+    history_from_open: bool,
+) -> tuple[dt.datetime, float]:
+    """Extend the leg start back over pullbacks that did not retrace the prior swing.
+    Works on zigzag swing pivots. The latest swing low is moved back to the
+    previous swing low while it is a higher low and the pullback into it was at
+    most `max_retracement` of the advance before it. The result is never later
+    than `start`: the plain reversal walk's answer is the floor (it can be fooled
+    by a few noisy candles into a tiny leg; the swing pivots are not)."""
+    pivots = _swing_pivots(bars, threshold)
+    lows = [i for i, pivot in enumerate(pivots) if pivot[2] == "L"]
+    if not lows:
+        return start
+    index = lows[-1]
+    merged = index
+    while merged >= 2:
+        earlier_low, peak, latest = pivots[merged - 2], pivots[merged - 1], pivots[merged]
+        swing = peak[1] - earlier_low[1]
+        if (
+            swing > 0
+            and latest[1] >= earlier_low[1]
+            and peak[1] - latest[1] <= max_retracement * swing
+        ):
+            merged -= 2
+        else:
+            break
+    if merged == 0 and not history_from_open:
+        return start  # the earliest pivot is only the edge of the data we hold
+    origin = pivots[merged]
+    return (origin[0], origin[1]) if origin[0] < start[0] else start
+
+
 def find_leg_start(
     candles_1m: typing.Sequence[typing.Any],
     direction: str,
     signal_at: dt.datetime,
     atr_value: float | None,
     session_open: dt.time,
+    max_retracement: float | None = LEG_MAX_RETRACEMENT,
 ) -> tuple[dt.datetime, float] | None:
-    """(start time, start price) of the leg ending at the signal, or None."""
+    """(start time, start price) of the leg ending at the signal, or None.
+
+    `max_retracement=None` is the plain reversal walk (a pullback of one
+    reversal threshold ends the leg); otherwise pullbacks of at most that
+    fraction of the preceding swing are absorbed into the leg (see the module
+    docstring)."""
     atr_value = _positive(atr_value)
     if atr_value is None or direction not in (BULLISH, BEARISH):
         return None
@@ -111,20 +219,20 @@ def find_leg_start(
         return None
     threshold = LEG_REVERSAL_ATR_MULTIPLE * atr_value
     bullish = direction == BULLISH
-    extreme: tuple[dt.datetime, float] | None = None
-    for candle in reversed(candles):
-        if extreme is not None:
-            if bullish and float(candle.high) >= extreme[1] + threshold:
-                return extreme
-            if not bullish and float(candle.low) <= extreme[1] - threshold:
-                return extreme
-        price = float(candle.low) if bullish else float(candle.high)
-        if extreme is None or (price < extreme[1] if bullish else price > extreme[1]):
-            extreme = (candle.start, price)
+    # bearish is the bullish problem on negated prices
+    if bullish:
+        bars = [(c.start, float(c.high), float(c.low)) for c in candles]
+    else:
+        bars = [(c.start, -float(c.low), -float(c.high)) for c in candles]
+    walked = _walk_back(bars, threshold)
     first = candles[0].start
-    if (first.hour, first.minute) == (session_open.hour, session_open.minute):
-        return extreme  # the leg started at (or after) the session open
-    return None  # history incomplete; the true start may lie earlier
+    from_open = (first.hour, first.minute) == (session_open.hour, session_open.minute)
+    if walked is None or (not walked[2] and not from_open):
+        return None  # history incomplete; the true start may lie earlier
+    start = (walked[0], walked[1])
+    if max_retracement is not None and walked[2]:
+        start = _merge_pullbacks(bars, start, threshold, max_retracement, from_open)
+    return (start[0], start[1] if bullish else -start[1])
 
 
 def build_entry_metrics(

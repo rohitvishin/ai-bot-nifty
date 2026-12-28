@@ -29,6 +29,7 @@ class StrategySettings:
     leg_mature_atr: float = 4.0
     leg_exhausted_atr: float = 6.0
     ema_stretch_atr: float = 2.5  # distance from EMA20 (in ATR) counted as stretched
+    leg_max_retracement: float = 0.5  # pullback (fraction of the prior swing) kept inside the leg; 0 = plain zigzag
     # --- higher timeframes ---------------------------------------------
     mtf_min_candles: int = 55  # candles needed per timeframe (EMA50 plus margin)
     mtf_max_age_candles: int = 3  # newest candle may be at most this many bars old
@@ -73,6 +74,7 @@ def strategy_settings_from_config(config: typing.Any) -> StrategySettings:
         leg_mature_atr=float(values.leg_mature_atr),
         leg_exhausted_atr=float(values.leg_exhausted_atr),
         ema_stretch_atr=float(values.ema_stretch_atr),
+        leg_max_retracement=float(values.leg_max_retracement),
         mtf_min_candles=int(values.mtf_min_candles),
         mtf_max_age_candles=int(values.mtf_max_age_candles),
         mtf_allow_counter_continuation=bool(values.mtf_allow_counter_continuation),

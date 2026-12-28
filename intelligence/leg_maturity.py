@@ -157,11 +157,15 @@ def assess_leg(
     sign = _sign(direction)
 
     source = "1m"
-    leg = find_leg_start(candles_1m, direction, signal_at, atr, session_open)
+    retracement = settings.leg_max_retracement or None  # 0 = plain zigzag
+    leg = find_leg_start(
+        candles_1m, direction, signal_at, atr, session_open, max_retracement=retracement
+    )
     if leg is None and candles_5m_today:
         source = "5m"
         leg = find_leg_start(
-            candles_5m_today, direction, signal_at, atr * math.sqrt(5.0), session_open
+            candles_5m_today, direction, signal_at, atr * math.sqrt(5.0), session_open,
+            max_retracement=retracement,
         )
     if leg is None:
         return LegAssessment(

@@ -186,6 +186,7 @@ class StrategyConfig:
     leg_mature_atr: float
     leg_exhausted_atr: float
     ema_stretch_atr: float
+    leg_max_retracement: float
     mtf_min_candles: int
     mtf_max_age_candles: int
     mtf_allow_counter_continuation: bool
@@ -724,6 +725,7 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
             leg_mature_atr=_env_float(env, "LEG_MATURE_ATR", default=4.0, minimum=0.2, maximum=50.0),
             leg_exhausted_atr=_env_float(env, "LEG_EXHAUSTED_ATR", default=6.0, minimum=0.3, maximum=50.0),
             ema_stretch_atr=_env_float(env, "LEG_EMA_STRETCH_ATR", default=2.5, minimum=0.2, maximum=20.0),
+            leg_max_retracement=_env_float(env, "LEG_MAX_RETRACEMENT", default=0.5, minimum=0.0, maximum=0.9),
             mtf_min_candles=_env_int(env, "MTF_MIN_CANDLES", default=55, minimum=51, maximum=500),
             mtf_max_age_candles=_env_int(env, "MTF_MAX_AGE_CANDLES", default=3, minimum=1, maximum=20),
             mtf_allow_counter_continuation=_env_str(

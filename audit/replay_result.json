@@ -1,0 +1,805 @@
+[
+ {
+  "id": "B7B410",
+  "t": "12-16T11:00",
+  "dir": "PE",
+  "win": false,
+  "R": -1.04,
+  "v1": 83.74,
+  "old": {
+   "leg": "MATURE",
+   "mv": 47.25,
+   "atr": 5.028,
+   "room": 5.3,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  },
+  "new": {
+   "leg": "MATURE",
+   "mv": 47.25,
+   "atr": 5.028,
+   "room": 5.3,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  }
+ },
+ {
+  "id": "EAC0A3",
+  "t": "12-16T11:00",
+  "dir": "PE",
+  "win": false,
+  "R": -1.02,
+  "v1": 84.7845,
+  "old": {
+   "leg": "MATURE",
+   "mv": 47.25,
+   "atr": 5.028,
+   "room": 5.3,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  },
+  "new": {
+   "leg": "MATURE",
+   "mv": 47.25,
+   "atr": 5.028,
+   "room": 5.3,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  }
+ },
+ {
+  "id": "79A5A6",
+  "t": "12-16T12:16",
+  "dir": "PE",
+  "win": true,
+  "R": 2.07,
+  "v1": 84.9959,
+  "old": {
+   "leg": "EXHAUSTED",
+   "mv": 63.05,
+   "atr": 7.313,
+   "room": 0.42,
+   "mtf": "STRONG",
+   "cls": "CONTINUATION",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 7.3 ATR move with room ratio 0.42 below 1",
+    "insufficient room: next support 25695.7 (15m_swing, 5m_swing, session_low) is 11.2 points away; room ratio 0.42 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "EXHAUSTED",
+   "mv": 63.05,
+   "atr": 7.313,
+   "room": 0.42,
+   "mtf": "STRONG",
+   "cls": "CONTINUATION",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 7.3 ATR move with room ratio 0.42 below 1",
+    "insufficient room: next support 25695.7 (15m_swing, 5m_swing, session_low) is 11.2 points away; room ratio 0.42 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "EF9BBF",
+  "t": "12-16T12:16",
+  "dir": "PE",
+  "win": true,
+  "R": 2.0,
+  "v1": 87.0114,
+  "old": {
+   "leg": "EXHAUSTED",
+   "mv": 63.05,
+   "atr": 7.313,
+   "room": 0.42,
+   "mtf": "STRONG",
+   "cls": "CONTINUATION",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 7.3 ATR move with room ratio 0.42 below 1",
+    "insufficient room: next support 25695.7 (15m_swing, 5m_swing, session_low) is 11.2 points away; room ratio 0.42 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "EXHAUSTED",
+   "mv": 63.05,
+   "atr": 7.313,
+   "room": 0.42,
+   "mtf": "STRONG",
+   "cls": "CONTINUATION",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 7.3 ATR move with room ratio 0.42 below 1",
+    "insufficient room: next support 25695.7 (15m_swing, 5m_swing, session_low) is 11.2 points away; room ratio 0.42 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "F8118D",
+  "t": "12-16T12:21",
+  "dir": "PE",
+  "win": false,
+  "R": -1.04,
+  "v1": 93.7847,
+  "old": {
+   "leg": "MATURE",
+   "mv": 27.55,
+   "atr": 2.813,
+   "room": 0.18,
+   "mtf": "STRONG",
+   "cls": "CONTINUATION",
+   "brk": "IMMEDIATE_REJECTION",
+   "rej": [
+    "breakout level reclaimed: a completed 1m candle closed back through 25717.5",
+    "insufficient room: next support 25695.7 (15m_swing, 5m_swing, session_low) is 5.8 points away; room ratio 0.18 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "EXHAUSTED",
+   "mv": 68.5,
+   "atr": 6.994,
+   "room": 0.18,
+   "mtf": "STRONG",
+   "cls": "CONTINUATION",
+   "brk": "IMMEDIATE_REJECTION",
+   "rej": [
+    "breakout level reclaimed: a completed 1m candle closed back through 25717.5",
+    "leg exhausted: 7.0 ATR move with room ratio 0.18 below 1; breakout structure invalidated",
+    "insufficient room: next support 25695.7 (15m_swing, 5m_swing, session_low) is 5.8 points away; room ratio 0.18 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "5F92CE",
+  "t": "12-16T12:37",
+  "dir": "PE",
+  "win": false,
+  "R": -1.0,
+  "v1": 88.5252,
+  "old": {
+   "leg": "DEVELOPING",
+   "mv": 5.45,
+   "atr": 0.578,
+   "room": 0.46,
+   "mtf": "STRONG",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "insufficient room: next support 25662.8 (session_low) is 8.7 points away; room ratio 0.46 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "MATURE",
+   "mv": 36.2,
+   "atr": 3.839,
+   "room": 0.46,
+   "mtf": "STRONG",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "insufficient room: next support 25662.8 (session_low) is 8.7 points away; room ratio 0.46 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "D39CD2",
+  "t": "12-16T13:38",
+  "dir": "PE",
+  "win": false,
+  "R": -1.09,
+  "v1": 76.6461,
+  "old": {
+   "leg": "DEVELOPING",
+   "mv": 5.7,
+   "atr": 0.651,
+   "room": 1.58,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  },
+  "new": {
+   "leg": "DEVELOPING",
+   "mv": 5.7,
+   "atr": 0.651,
+   "room": 1.58,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  }
+ },
+ {
+  "id": "7A4FD2",
+  "t": "12-16T14:06",
+  "dir": "PE",
+  "win": true,
+  "R": 2.06,
+  "v1": 88.9182,
+  "old": {
+   "leg": "DEVELOPING",
+   "mv": 2.4,
+   "atr": 0.307,
+   "room": 1.34,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  },
+  "new": {
+   "leg": "MATURE",
+   "mv": 28.1,
+   "atr": 3.593,
+   "room": 1.34,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  }
+ },
+ {
+  "id": "F13440",
+  "t": "12-16T14:06",
+  "dir": "PE",
+  "win": false,
+  "R": -1.03,
+  "v1": 86.8994,
+  "old": {
+   "leg": "DEVELOPING",
+   "mv": 2.4,
+   "atr": 0.307,
+   "room": 1.34,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  },
+  "new": {
+   "leg": "MATURE",
+   "mv": 28.1,
+   "atr": 3.593,
+   "room": 1.34,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  }
+ },
+ {
+  "id": "77D538",
+  "t": "12-16T14:14",
+  "dir": "PE",
+  "win": false,
+  "R": -1.02,
+  "v1": 92.121,
+  "old": {
+   "leg": "EXHAUSTED",
+   "mv": 31.35,
+   "atr": 4.231,
+   "room": 0.11,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 4.2 ATR move with room ratio 0.11 below 1",
+    "insufficient room: next support 25652.7 (session_low) is 2.1 points away; room ratio 0.11 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "EXHAUSTED",
+   "mv": 55.4,
+   "atr": 7.477,
+   "room": 0.11,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 7.5 ATR move with room ratio 0.11 below 1",
+    "insufficient room: next support 25652.7 (session_low) is 2.1 points away; room ratio 0.11 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "A05DE1",
+  "t": "12-17T10:19",
+  "dir": "CE",
+  "win": false,
+  "R": -1.01,
+  "v1": 88.6973,
+  "old": {
+   "leg": "DEVELOPING",
+   "mv": 59.65,
+   "atr": 3.776,
+   "room": 2.85,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "5m BEARISH, 15m BEARISH; counter-regime breakout continuation is not allowed"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "DEVELOPING",
+   "mv": 59.65,
+   "atr": 3.776,
+   "room": 2.85,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "5m BEARISH, 15m BEARISH; counter-regime breakout continuation is not allowed"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "00DCA6",
+  "t": "12-17T10:40",
+  "dir": "CE",
+  "win": true,
+  "R": 2.03,
+  "v1": 80.615,
+  "old": {
+   "leg": "FRESH",
+   "mv": 9.35,
+   "atr": 0.682,
+   "room": 1.69,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "FAILED_BREAKOUT",
+   "rej": [
+    "breakout level reclaimed: a completed 1m candle closed back through 25566.8",
+    "5m BEARISH, 15m BEARISH; counter-regime breakout continuation is not allowed"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "FRESH",
+   "mv": 9.35,
+   "atr": 0.682,
+   "room": 1.69,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "FAILED_BREAKOUT",
+   "rej": [
+    "breakout level reclaimed: a completed 1m candle closed back through 25566.8",
+    "5m BEARISH, 15m BEARISH; counter-regime breakout continuation is not allowed"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "5B9D8E",
+  "t": "12-17T10:53",
+  "dir": "CE",
+  "win": false,
+  "R": -1.01,
+  "v1": 87.8877,
+  "old": {
+   "leg": "EXHAUSTED",
+   "mv": 45.0,
+   "atr": 4.006,
+   "room": 0.8,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "leg exhausted: 4.0 ATR move with room ratio 0.80 below 1",
+    "5m NEUTRAL, 15m BEARISH; counter-regime breakout continuation is not allowed",
+    "insufficient room: next resistance 25618.5 (session_high) is 10.9 points away; room ratio 0.80 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "EXHAUSTED",
+   "mv": 45.0,
+   "atr": 4.006,
+   "room": 0.8,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "leg exhausted: 4.0 ATR move with room ratio 0.80 below 1",
+    "5m NEUTRAL, 15m BEARISH; counter-regime breakout continuation is not allowed",
+    "insufficient room: next resistance 25618.5 (session_high) is 10.9 points away; room ratio 0.80 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "3B30BF",
+  "t": "12-17T11:19",
+  "dir": "CE",
+  "win": true,
+  "R": 2.0,
+  "v1": 75.0731,
+  "old": {
+   "leg": "FRESH",
+   "mv": 20.0,
+   "atr": 1.904,
+   "room": 1.17,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "REVERSAL_REJECTION",
+   "rej": [],
+   "miss": []
+  },
+  "new": {
+   "leg": "FRESH",
+   "mv": 20.0,
+   "atr": 1.904,
+   "room": 1.17,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "REVERSAL_REJECTION",
+   "rej": [],
+   "miss": []
+  }
+ },
+ {
+  "id": "00AC9A",
+  "t": "12-17T11:56",
+  "dir": "CE",
+  "win": false,
+  "R": -1.02,
+  "v1": 84.5573,
+  "old": {
+   "leg": "EXHAUSTED",
+   "mv": 47.45,
+   "atr": 4.892,
+   "room": 0.17,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 4.9 ATR move with room ratio 0.17 below 1",
+    "5m BULLISH, 15m BEARISH; counter-regime breakout continuation is not allowed",
+    "insufficient room: next resistance 25618.5 (15m_swing, 5m_swing, session_high) is 5.9 points away; room ratio 0.17 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "EXHAUSTED",
+   "mv": 47.45,
+   "atr": 4.892,
+   "room": 0.17,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 4.9 ATR move with room ratio 0.17 below 1",
+    "5m BULLISH, 15m BEARISH; counter-regime breakout continuation is not allowed",
+    "insufficient room: next resistance 25618.5 (15m_swing, 5m_swing, session_high) is 5.9 points away; room ratio 0.17 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "DB8400",
+  "t": "12-17T13:10",
+  "dir": "PE",
+  "win": false,
+  "R": -1.03,
+  "v1": 75.6595,
+  "old": {
+   "leg": "DEVELOPING",
+   "mv": 0.8,
+   "atr": 0.077,
+   "room": 1.04,
+   "mtf": "NEUTRAL",
+   "cls": "NEUTRAL_CONTEXT",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  },
+  "new": {
+   "leg": "EXHAUSTED",
+   "mv": 53.6,
+   "atr": 5.156,
+   "room": 1.04,
+   "mtf": "NEUTRAL",
+   "cls": "NEUTRAL_CONTEXT",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "leg exhausted: 5.2 ATR move with exhaustion behaviour in the latest candles"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "270BC6",
+  "t": "12-17T14:18",
+  "dir": "CE",
+  "win": false,
+  "R": -1.03,
+  "v1": 82.3542,
+  "old": {
+   "leg": "MATURE",
+   "mv": 33.3,
+   "atr": 3.536,
+   "room": 0.21,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "insufficient room: next resistance 25656.1 (15m_swing, 5m_swing) is 3.6 points away; room ratio 0.21 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "MATURE",
+   "mv": 33.3,
+   "atr": 3.536,
+   "room": 0.21,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "insufficient room: next resistance 25656.1 (15m_swing, 5m_swing) is 3.6 points away; room ratio 0.21 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "3E297A",
+  "t": "12-18T11:07",
+  "dir": "CE",
+  "win": false,
+  "R": -1.02,
+  "v1": 83.6518,
+  "old": {
+   "leg": "EXHAUSTED",
+   "mv": 50.0,
+   "atr": 4.776,
+   "room": 0.43,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "leg exhausted: 4.8 ATR move with room ratio 0.43 below 1",
+    "insufficient room: next resistance 25764.2 (session_high) is 6.9 points away; room ratio 0.43 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "EXHAUSTED",
+   "mv": 109.95,
+   "atr": 10.503,
+   "room": 0.43,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "leg exhausted: 10.5 ATR move with room ratio 0.43 below 1",
+    "insufficient room: next resistance 25764.2 (session_high) is 6.9 points away; room ratio 0.43 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "B6A9E2",
+  "t": "12-18T12:00",
+  "dir": "PE",
+  "win": false,
+  "R": -1.0,
+  "v1": 82.2275,
+  "old": {
+   "leg": "EXHAUSTED",
+   "mv": 78.75,
+   "atr": 7.526,
+   "room": 0.01,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 7.5 ATR move with room ratio 0.01 below 1",
+    "5m BULLISH, 15m BULLISH; counter-regime breakout continuation is not allowed",
+    "insufficient room: next support 25706.5 (15m_swing) is 0.3 points away; room ratio 0.01 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "EXHAUSTED",
+   "mv": 78.75,
+   "atr": 7.526,
+   "room": 0.01,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 7.5 ATR move with room ratio 0.01 below 1",
+    "5m BULLISH, 15m BULLISH; counter-regime breakout continuation is not allowed",
+    "insufficient room: next support 25706.5 (15m_swing) is 0.3 points away; room ratio 0.01 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "267CAF",
+  "t": "12-18T12:29",
+  "dir": "CE",
+  "win": false,
+  "R": -1.03,
+  "v1": 78.2506,
+  "old": null,
+  "new": null
+ },
+ {
+  "id": "BF5BA3",
+  "t": "12-18T13:43",
+  "dir": "CE",
+  "win": true,
+  "R": 2.03,
+  "v1": 83.3543,
+  "old": null,
+  "new": null
+ },
+ {
+  "id": "9729C5",
+  "t": "12-18T14:34",
+  "dir": "CE",
+  "win": false,
+  "R": -1.01,
+  "v1": 82.1045,
+  "old": {
+   "leg": "MATURE",
+   "mv": 18.35,
+   "atr": 2.567,
+   "room": 0.28,
+   "mtf": "STRONG",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "insufficient room: next resistance 25795.8 (15m_swing, session_high) is 4.3 points away; room ratio 0.28 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "MATURE",
+   "mv": 18.35,
+   "atr": 2.567,
+   "room": 0.28,
+   "mtf": "STRONG",
+   "cls": "CONTINUATION",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [
+    "insufficient room: next resistance 25795.8 (15m_swing, session_high) is 4.3 points away; room ratio 0.28 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "A3FAA6",
+  "t": "12-21T10:15",
+  "dir": "PE",
+  "win": false,
+  "R": -1.03,
+  "v1": 90.6833,
+  "old": {
+   "leg": "EXHAUSTED",
+   "mv": 83.65,
+   "atr": 7.988,
+   "room": 0.05,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 8.0 ATR move with room ratio 0.05 below 1",
+    "insufficient room: next support 25564.4 (session_low) is 1.2 points away; room ratio 0.05 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "EXHAUSTED",
+   "mv": 83.65,
+   "atr": 7.988,
+   "room": 0.05,
+   "mtf": "PARTIAL",
+   "cls": "CONTINUATION",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 8.0 ATR move with room ratio 0.05 below 1",
+    "insufficient room: next support 25564.4 (session_low) is 1.2 points away; room ratio 0.05 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "FF3B31",
+  "t": "12-21T10:57",
+  "dir": "CE",
+  "win": false,
+  "R": -1.01,
+  "v1": 83.3147,
+  "old": {
+   "leg": "EXHAUSTED",
+   "mv": 36.25,
+   "atr": 4.213,
+   "room": 0.17,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 4.2 ATR move with room ratio 0.17 below 1",
+    "5m BEARISH, 15m NEUTRAL; counter-regime breakout continuation is not allowed",
+    "insufficient room: next resistance 25618.5 (15m_swing) is 3.2 points away; room ratio 0.17 below the minimum 1"
+   ],
+   "miss": []
+  },
+  "new": {
+   "leg": "EXHAUSTED",
+   "mv": 36.25,
+   "atr": 4.213,
+   "room": 0.17,
+   "mtf": "COUNTER_REGIME",
+   "cls": "REVERSAL",
+   "brk": "LATE_CONTINUATION",
+   "rej": [
+    "leg exhausted: 4.2 ATR move with room ratio 0.17 below 1",
+    "5m BEARISH, 15m NEUTRAL; counter-regime breakout continuation is not allowed",
+    "insufficient room: next resistance 25618.5 (15m_swing) is 3.2 points away; room ratio 0.17 below the minimum 1"
+   ],
+   "miss": []
+  }
+ },
+ {
+  "id": "343A18",
+  "t": "12-28T13:08",
+  "dir": "CE",
+  "win": false,
+  "R": -1.02,
+  "v1": 76.5461,
+  "old": {
+   "leg": "FRESH",
+   "mv": 2.1,
+   "atr": 0.247,
+   "room": 1.46,
+   "mtf": "NEUTRAL",
+   "cls": "NEUTRAL_CONTEXT",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  },
+  "new": {
+   "leg": "MATURE",
+   "mv": 34.35,
+   "atr": 4.037,
+   "room": 1.46,
+   "mtf": "NEUTRAL",
+   "cls": "NEUTRAL_CONTEXT",
+   "brk": "CLEAN_BREAKOUT_RETEST",
+   "rej": [],
+   "miss": []
+  }
+ }
+]

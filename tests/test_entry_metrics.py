@@ -468,3 +468,62 @@ def test_compute_entry_metrics_never_raises_and_alert_text_is_unchanged(bundle, 
     sid = app_main.signal_id_for(bundle.decision.idempotency_key)
     text = store.get_notification(f"alert:{sid}")["message_text"]
     assert text == draft_for(bundle).alert_text  # Telegram content identical
+
+
+# ------------------------------------------------- retest inside a leg (retracement merge)
+def retest_series(sign=1.0):
+    """ATR 10 -> reversal threshold 15. Opening dip to 100 at 10:03, rally to 190 (90 pts),
+    a retest pullback to 165 (25 pts, 28% of the rally), then a break back up. Bearish is the mirror."""
+    path = [(110, 120), (104, 114), (100, 108), (100, 110), (110, 125), (125, 145), (145, 170), (170, 190),
+            (175, 188), (168, 180), (165, 175), (170, 182), (178, 190)]
+    if sign < 0:
+        path = [(400 - hi, 400 - lo) for lo, hi in path]
+    return bars("10:00", path)
+
+
+def test_retest_does_not_restart_the_bullish_leg():
+    candles = retest_series()
+    plain = find_leg_start(candles, "BULLISH", t("10:13"), 10.0, OPEN, max_retracement=None)
+    merged = find_leg_start(candles, "BULLISH", t("10:13"), 10.0, OPEN)
+    assert plain[1] == 165.0 and plain[0] == t("10:10")      # the retest low
+    assert merged == (t("10:02"), 100.0)                     # the real start of the move
+
+
+def test_retest_does_not_restart_the_bearish_leg():
+    candles = retest_series(-1.0)
+    plain = find_leg_start(candles, "BEARISH", t("10:13"), 10.0, OPEN, max_retracement=None)
+    merged = find_leg_start(candles, "BEARISH", t("10:13"), 10.0, OPEN)
+    assert plain == (t("10:10"), 235.0)
+    assert merged == (t("10:02"), 300.0)
+
+
+def test_a_deep_pullback_still_ends_the_leg():
+    candles = bars("10:00", [(110, 120), (104, 114), (100, 108), (100, 110), (110, 125), (125, 145),
+                             (145, 170), (170, 190), (150, 175), (130, 150), (120, 140), (135, 150),
+                             (150, 165), (160, 178)])
+    # pullback 190 -> 120 retraces 78% of the 90-point rally: the leg restarts at the pullback low
+    merged = find_leg_start(candles, "BULLISH", t("10:14"), 10.0, OPEN)
+    assert merged[1] == 120.0
+
+
+def test_a_lower_low_ends_the_leg_even_if_the_pullback_is_shallow():
+    candles = bars("10:00", [(110, 120), (104, 114), (100, 108), (100, 110), (110, 125), (125, 145),
+                             (145, 170), (170, 190), (160, 185), (150, 170), (95, 150), (100, 140),
+                             (112, 128), (120, 135)])
+    merged = find_leg_start(candles, "BULLISH", t("10:14"), 10.0, OPEN)
+    # the 95 low undercuts the earlier 100 low: the leg may not reach back past it
+    assert merged[0] >= t("10:10")
+
+
+def test_zero_retracement_setting_restores_the_plain_walk():
+    candles = retest_series()
+    assert find_leg_start(candles, "BULLISH", t("10:13"), 10.0, OPEN, max_retracement=None) == (
+        t("10:10"), 165.0)
+
+
+def test_merge_never_runs_on_incomplete_history():
+    mid_session = bars("11:00", [(110, 120), (104, 114), (100, 108), (100, 110), (110, 125), (125, 145),
+                                 (145, 170), (170, 190), (175, 188), (168, 180), (165, 175), (170, 182)])
+    assert find_leg_start(mid_session, "BULLISH", t("11:12"), 10.0, OPEN) is not None  # confirmed swing
+    flat = bars("11:00", [(100, 105)] * 8)
+    assert find_leg_start(flat, "BULLISH", t("11:08"), 10.0, OPEN) is None

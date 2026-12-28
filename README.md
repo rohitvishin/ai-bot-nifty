@@ -327,6 +327,7 @@ scoring -> contract selection -> risk gates -> signal -> Telegram.
 | STRUCT_CLUSTER_ATR / STRUCT_MIN_LEVEL_SCORE / STRUCT_OPENING_RANGE_MINUTES | no | 0.5 / 2.0 / 15 | Level zone width (x ATR), meaningful-zone score, opening range length |
 | ROOM_MIN_RATIO / ROOM_TARGET_FRACTION / ROOM_BUFFER_ATR / ROOM_FULL_CREDIT_RATIO | no | 1.0 / 0.6 / 0.25 / 3.0 | Remaining-room gates and score scale |
 | LEG_DEVELOPING_ATR / LEG_MATURE_ATR / LEG_EXHAUSTED_ATR / LEG_EMA_STRETCH_ATR | no | 2 / 4 / 6 / 2.5 | Leg maturity thresholds (ATR) |
+| LEG_MAX_RETRACEMENT | no | 0.5 | Pullback (fraction of the prior swing) kept inside the leg, so a retest does not restart it. 0 = plain zigzag |
 | MTF_MIN_CANDLES / MTF_MAX_AGE_CANDLES / MTF_ALLOW_COUNTER_CONTINUATION | no | 55 / 3 / false | 5m/15m readiness and counter-regime policy |
 | BREAKOUT_WEAK_BODY_ATR / BREAKOUT_LATE_SECONDS / BREAKOUT_LATE_EXTENSION_ATR | no | 0.35 / 900 / 1.5 | Breakout quality thresholds |
 | HISTORY_SEED_ENABLED / HISTORY_SEED_LOOKBACK_DAYS | no | true / 10 | Seed 5m/15m candles from Upstox history at start |
