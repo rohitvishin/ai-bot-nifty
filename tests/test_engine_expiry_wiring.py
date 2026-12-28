@@ -7,10 +7,10 @@ from zoneinfo import ZoneInfo
 
 import main as app_main
 from broker.instruments import IndexInstrument, InstrumentDataError, build_option_universe
-from intelligence.setup_schema import SetupCandidate
 from test_instruments import FakeApi
 from test_lifecycle import engine, run_until_sigterm  # noqa: F401  (fixtures)
 from test_expiry_rollover import rows_for
+from vx_fixtures import fake_signal
 
 ZONE = ZoneInfo("Asia/Kolkata")
 INDEX = IndexInstrument("NSE_INDEX|Nifty 50", "NIFTY 50", "Nifty 50", "NSE_INDEX")
@@ -31,16 +31,10 @@ def stale_and_fresh():
     return stale, fresh
 
 
-def candidate():
-    now = dt.datetime.now(ZONE)
-    return SetupCandidate(
-        candidate_id="exp-1", direction="BEARISH", setup_type="BREAKOUT_RETEST", detected_at=now,
-        reference_level=25450.0, entry_trigger=25440.0, invalidation_level=25460.0,
-        exit_logic="Exit if a completed 1m candle closes above 25450.", evidence=("breakdown",),
-        expiry=now + dt.timedelta(minutes=30), breakout_at=now - dt.timedelta(minutes=6),
-        retest_price=25451.0,
-    )
-
+def vx_signal_now():
+    """A fresh VX signal injected into the live loop in place of the old setup candidate."""
+    return fake_signal(dt.datetime.now(ZONE) - dt.timedelta(seconds=5), direction="BEARISH",
+                       module="REJECT", stop_level=25460.0, close=25440.0)
 
 def patch_engine(monkeypatch, engine, discoveries, with_candidate=False):
     calls = []
@@ -53,9 +47,9 @@ def patch_engine(monkeypatch, engine, discoveries, with_candidate=False):
         return result
 
     monkeypatch.setattr(app_main.instruments, "discover_universe", discover)
-    monkeypatch.setattr(app_main, "fetch_seed_candles", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no seeds")))
     if with_candidate:
-        monkeypatch.setattr(app_main.DirectionalSetupEngine, "evaluate", lambda self, *a, **k: [candidate()])
+        signal = vx_signal_now()
+        monkeypatch.setattr(app_main.VXEngine, "update", lambda self, candles: [signal])
     return calls
 
 
@@ -94,8 +88,8 @@ def test_selection_stays_suspended_while_the_rebuild_keeps_failing(
     assert "Universe rebuild FAILED" in text and "master unavailable" in text
     assert "Option selection SUSPENDED" in text
     assert engine.feed.updates == []                                   # nothing resubscribed
-    reviews = [r.getMessage() for r in caplog.records if "Candidate review" in r.getMessage()]
-    assert reviews and all("contract=NONE" in line for line in reviews)
+    decisions = [r.getMessage() for r in caplog.records if r.getMessage().startswith("VX decision")]
+    assert decisions and all("NO_TRADE" in line for line in decisions)   # no contract is ever chosen
     assert not any(m.startswith("NIFTY SIGNAL ENGINE\n\nBUY") for m in telegram_outbox)
 
 

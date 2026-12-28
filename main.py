@@ -1,16 +1,18 @@
 """Application entry point.
 
-Phase 0 scope:
-- Startup validation of configuration (--check-config).
-- Structured logging to console and a rotating file under LOG_DIR.
-- Basic startup/shutdown flow with graceful termination on SIGINT/SIGTERM.
-- No broker connection, market data handling or trading logic yet.
+NIFTY options signal engine. ALERT-ONLY: it never places, modifies or closes
+broker orders; every trade is executed manually by the user.
+
+The only active strategy is VX (volatility-expansion state machine,
+`strategy/vx.py`). The previous breakout/retest, scoring and multi-timeframe
+paths are no longer wired into the live loop.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import dataclasses
 import datetime as dt
 import logging
 import logging.handlers
@@ -32,23 +34,12 @@ from broker.upstox_client import (
 from config import AppConfig, ConfigError, load_config
 from data.candle_builder import CandleBuilder
 from data.collector import MarketDataCollector
-from data.history import fetch_seed_candles
 from data.data_quality import DataQualityMonitor, InstrumentInputs, data_gate
 from features import build_feature_snapshot, summarize_snapshot
 from intelligence.market_regime import (
     MarketRegimeClassifier,
     RegimeInputs,
     thresholds_from_config,
-)
-from intelligence.directional_engine import DirectionalSetupEngine
-from intelligence.setup_schema import setup_thresholds_from_config
-from intelligence.mtf_context import HigherTimeframeSeeds
-from intelligence.strategy_assessment import assess_candidate, build_market_context
-from intelligence.strategy_settings import strategy_settings_from_config
-from intelligence.opportunity_scoring import (
-    build_scoring_contexts,
-    score_opportunity,
-    scoring_settings_from_config,
 )
 from options.contract_selector import select_contract
 from options.option_evaluator import build_quote_views, option_settings_from_config
@@ -88,7 +79,10 @@ from notifications.message_formatter import (
     format_alert,
 )
 from notifications.telegram_bot import TelegramClient
-from risk.risk_manager import RiskInputs, decide, risk_settings_from_config
+from risk.risk_manager import risk_settings_from_config
+from risk.vx_decision import VXAssessment, VXRiskInputs, decide_vx
+from signals import vx_reporting
+from strategy.vx import VXEngine, VXSignal, candidate_for
 from signals.opportunity_context import build_opportunity_context
 from signals.opportunity_monitor import OpportunityMonitor, monitor_settings_from_config
 from signals.signal_manager import SqliteSignalState
@@ -358,7 +352,8 @@ def compute_entry_metrics(
     price_features: Mapping[str, Any],
     session_open: str,
 ) -> dict[str, Any] | None:
-    """Entry-quality metrics for a decision; None on any failure (never raises)."""
+    """LEGACY (breakout/retest era): not called by the live VX loop; kept so historical
+    records and their tests remain verifiable. Entry-quality metrics; None on any failure."""
     try:
         candidate = next(
             (c for c in candidates if c.candidate_id == decision.setup_candidate_id),
@@ -432,7 +427,10 @@ def report_opportunity(
     skip_logged: set[tuple[str, str]] | None = None,
     entry_metrics: Callable[[], Mapping[str, Any] | None] | None = None,
 ) -> bool:
-    """Build the alert, persist signal + ACTIVE opportunity + PENDING alert.
+    """LEGACY (scored breakout/retest alerts): not called by the live VX loop, which uses
+    `signals.vx_reporting.report_vx_signal`. Retained for historical-record tests.
+
+    Build the alert, persist signal + ACTIVE opportunity + PENDING alert.
 
     Nothing is recorded unless a valid, placeholder-free alert message can be
     produced, so a stored opportunity always has a deliverable alert.
@@ -518,6 +516,15 @@ def report_opportunity(
     return recorded
 
 
+def _unfilled_disposition(last: "VXAssessment | None") -> tuple[str, str]:
+    """Final disposition of a VX setup whose validity window ended without an alert."""
+    if last is None:
+        return "EXPIRED", "validity window ended before the setup could be evaluated"
+    if last.validation_reasons:
+        return "VALIDATION_REJECTED", "; ".join(last.validation_reasons[:3])
+    if last.risk_reasons:
+        return "RISK_BLOCKED", "; ".join(last.risk_reasons[:3])
+    return "EXPIRED", "validity window ended before an alert could be recorded"
 def store_status(config: AppConfig) -> int:
     """Print operational-store health: schema, tables, counters, size."""
     try:
@@ -696,6 +703,11 @@ def run(config: AppConfig) -> int:
             quote_lookup=lambda _key: None, age_lookup=lambda _key: None,
         )
         resumed = monitor.refresh()
+        for stale_vx in store.pending_vx_signals():
+            store.finalize_vx_signal(
+                stale_vx['vx_signal_id'], 'EXPIRED',
+                'engine restarted before the setup was resolved', exchange_clock(),
+            )
         extra_keys = sorted(monitor.active_instrument_keys() - set(keys))
         logger.info(
             "Restart recovery: resuming %d ACTIVE opportunities "
@@ -778,58 +790,16 @@ def run(config: AppConfig) -> int:
         )
         index_key = universe.underlying_index.instrument_key
         option_keys = universe.monitoring_instrument_keys
-        strategy_settings = strategy_settings_from_config(config)
-        session_open_time = dt.time.fromisoformat(config.trading.market_open)
-        seeds = HigherTimeframeSeeds()
-        seeded_on: dt.date | None = None
-
-        def seed_higher_timeframes(now: dt.datetime) -> None:
-            """Fetch previous-session and today's completed 5m/15m candles."""
-            for interval in (5, 15):
-                try:
-                    result = fetch_seed_candles(
-                        rest, index_key, interval, now, config.trading.timezone,
-                        config.trading.market_open, config.trading.market_close,
-                        config.strategy.seed_lookback_days,
-                    )
-                except (UpstoxAuthError, UpstoxRateLimitError):
-                    raise
-                except Exception as exc:  # seeding must never stop the engine
-                    logger.exception("Higher-timeframe seeding raised unexpectedly")
-                    seeds.status[f"{interval}m"] = f"seeding error: {type(exc).__name__}"
-                    continue
-                if result.ok:
-                    seeds.seed(
-                        result.timeframe, result.candles, result.detail,
-                        result.session_closes,
-                    )
-                    logger.info("Seeded %s: %s", result.timeframe, result.detail)
-                else:
-                    seeds.status[result.timeframe] = result.detail
-                    logger.error(
-                        "Higher-timeframe seeding failed (%s): %s. The %s context "
-                        "stays INSUFFICIENT_DATA until enough live candles exist.",
-                        result.timeframe, result.detail, result.timeframe,
-                    )
-
-        if config.strategy.seed_enabled:
-            seed_higher_timeframes(exchange_clock())
-            seeded_on = exchange_clock().date()
-        else:
-            logger.warning("Higher-timeframe seeding is disabled (HISTORY_SEED_ENABLED).")
         prior_option_quotes: dict[str, object] = {}
         last_prior_capture: dt.datetime | None = None
         regime_thresholds = thresholds_from_config(config)
         regime_classifier = MarketRegimeClassifier(regime_thresholds)
         last_five_minute_start: dt.datetime | None = None
         last_regime_label: str | None = None
-        setup_engine = DirectionalSetupEngine(
-            setup_thresholds_from_config(config)
-        )
-        last_candidate_ids: tuple[str, ...] = ()
-        scoring_settings = scoring_settings_from_config(config)
-        last_score_summary: tuple[str, ...] = ()
-        last_review_state: tuple | None = None
+        vx_engine = VXEngine()
+        pending_vx: dict[str, VXSignal] = {}
+        vx_last: dict[str, VXAssessment] = {}
+        last_vx_summary: dict[str, tuple] = {}
         last_selection_atm: float | None = None
         last_expiry_status: tuple | None = None
         last_suspended_logged: tuple | None = None
@@ -869,12 +839,12 @@ def run(config: AppConfig) -> int:
                 "by active opportunities, %d total", len(added), len(removed),
                 len(protected), len(desired),
             )
-        last_review_at: dt.datetime | None = None
         option_settings = option_settings_from_config(config)
-        last_selection_summary: tuple[str, ...] = ()
+        # VX has no premium-direction confirmation: the 'falling premium contradicts the
+        # setup' contract rule belonged to the old strategy and is switched off here.
+        vx_option_settings = dataclasses.replace(option_settings, require_premium_confirmation=False)
         risk_settings = risk_settings_from_config(config)
         signal_state = SqliteSignalState(store, config.trading.max_daily_trades)
-        last_decision_summary: tuple[str, ...] = ()
         last_index_state: str | None = None
         last_connection_state: str | None = None
         last_cleanup: dt.datetime | None = None
@@ -946,12 +916,6 @@ def run(config: AppConfig) -> int:
                     startup_notice_sent = True
             for target in builders.values():
                 target.complete_as_of(exchange_now)
-            if config.strategy.seed_enabled and seeded_on != exchange_now.date():
-                try:
-                    seed_higher_timeframes(exchange_now)
-                except (UpstoxAuthError, UpstoxRateLimitError):
-                    logger.exception("Daily higher-timeframe re-seed failed")
-                seeded_on = exchange_now.date()
             monitor.sweep(
                 exchange_now,
                 feed_connected=collector.connection_state() == "CONNECTED",
@@ -1010,29 +974,6 @@ def run(config: AppConfig) -> int:
                     logger.info("Regime evidence: %s", line)
                 last_regime_label = regime.regime
             completed_closes_series = index_builder.candles("1m")
-            candidates = setup_engine.evaluate(
-                completed_closes_series,
-                chain_metrics=snapshot.chain,
-                exchange_now=exchange_now,
-            )
-            candidate_ids = tuple(c.candidate_id for c in candidates)
-            if candidate_ids != last_candidate_ids:
-                logger.info(
-                    "Active directional candidates: %d", len(candidates)
-                )
-                for candidate in candidates:
-                    logger.info(
-                        "Candidate %s: direction=%s type=%s reference=%s "
-                        "entry_trigger=%s invalidation=%s expiry=%s",
-                        candidate.candidate_id,
-                        candidate.direction,
-                        candidate.setup_type,
-                        candidate.reference_level,
-                        candidate.entry_trigger,
-                        candidate.invalidation_level,
-                        candidate.expiry.isoformat(),
-                    )
-                last_candidate_ids = candidate_ids
             index_quote = collector.quote(index_key)
             last_close = (
                 float(index_quote.ltp)
@@ -1043,11 +984,12 @@ def run(config: AppConfig) -> int:
                     else None
                 )
             )
-            quote_views = build_quote_views(
+            # No prior-quote history is passed: VX does not use premium direction as a filter.
+            vx_quote_views = build_quote_views(
                 option_keys,
                 quote_lookup=collector.quote,
                 age_lookup=collector.quote_age_seconds,
-                prior_lookup=prior_option_quotes.get,
+                prior_lookup=None,
             )
             # Strikes are chosen around the LIVE ATM, not the one captured when the
             # universe was built (possibly hours and hundreds of points ago).
@@ -1065,92 +1007,6 @@ def run(config: AppConfig) -> int:
                 if note:
                     logger.warning("Option coverage: %s", note)
                 last_selection_atm = selection_atm
-            selection_summaries: list[str] = []
-            selections_by_type: dict[str, object] = {}
-            if candidates and not expiry_tradable:
-                suspended = (exchange_now.date(), universe.expiry)
-                if suspended != last_suspended_logged:
-                    logger.error(
-                        "Option selection SUSPENDED: active expiry %s is not tradable at "
-                        "%s and the universe could not be rebuilt yet (%s)",
-                        universe.expiry.isoformat(), exchange_now.isoformat(timespec="seconds"),
-                        universe_manager.last_error or "rebuild pending",
-                    )
-                    last_suspended_logged = suspended
-            for candidate in (candidates if expiry_tradable else ()):
-                selection = select_contract(
-                    candidate=candidate,
-                    contracts=universe.monitored_contracts,
-                    atm_strike=selection_atm,
-                    strike_interval=universe.strike_interval,
-                    active_expiry=universe.expiry,
-                    quote_views=quote_views,
-                    exchange_now=exchange_now,
-                    settings=option_settings,
-                )
-                chosen = (
-                    selection.selected.trading_symbol
-                    if selection.selected is not None
-                    else "NONE"
-                )
-                selection_summaries.append(
-                    f"{candidate.candidate_id}->{chosen}"
-                )
-                selections_by_type.setdefault(selection.option_type, selection)
-            if tuple(selection_summaries) != last_selection_summary:
-                for summary in selection_summaries:
-                    logger.info("Contract selection %s", summary)
-                last_selection_summary = tuple(selection_summaries)
-            atr_result = snapshot.price["atr"]
-            atr_value = float(atr_result.value) if atr_result.available else None
-            ema20_result = snapshot.price["ema20"]
-            ema20_value = float(ema20_result.value) if ema20_result.available else None
-            today_1m = [c for c in completed_closes_series if c.start.date() == exchange_now.date()]
-            market_context = build_market_context(
-                seeds, candles_5m, index_builder.candles("15m"), today_1m,
-                atr_value, exchange_now, strategy_settings, config.trading.market_open,
-            )
-            assessments_by_type: dict[str, object] = {}
-            for candidate in candidates:
-                option_type = "CE" if candidate.direction == "BULLISH" else "PE"
-                if option_type in assessments_by_type:
-                    continue
-                try:
-                    assessments_by_type[option_type] = assess_candidate(
-                        option_type, candidate, market_context, last_close, atr_value,
-                        ema20_value, today_1m, None, exchange_now, session_open_time,
-                        strategy_settings,
-                    )
-                except Exception:
-                    logger.exception("Strategy assessment failed for %s", candidate.candidate_id)
-            score_summaries: list[str] = []
-            scores_by_type: dict[str, object] = {}
-            for scoring_direction in ("CE", "PE"):
-                score = score_opportunity(
-                    config=scoring_settings,
-                    **build_scoring_contexts(
-                        scoring_direction,
-                        snapshot,
-                        regime,
-                        candidates,
-                        last_close,
-                        assessment=assessments_by_type.get(scoring_direction),
-                        selection=selections_by_type.get(scoring_direction),
-                        strategy_settings=strategy_settings,
-                    ),
-                )
-                scores_by_type[scoring_direction] = score
-                score_summaries.append(
-                    f"{score.direction}:{score.normalized_score:.1f}/{score.band}"
-                    f"/conf{score.coverage_percent:.0f}%"
-                    f"/elig{'Y' if score.alert_eligible_by_score else 'N'}"
-                    + (f"/missing={','.join(score.critical_missing)}" if score.critical_missing else "")
-                )
-            if tuple(score_summaries) != last_score_summary:
-                for direction_summary in score_summaries:
-                    logger.info("Opportunity score %s", direction_summary)
-                last_score_summary = tuple(score_summaries)
-
             health_now = collector.health_snapshot()
             segment_statuses = health_now["segment_statuses"]
             index_state = results[index_key].state.value
@@ -1191,98 +1047,119 @@ def run(config: AppConfig) -> int:
             required_allowed, required_blocking = data_gate(
                 {index_key: results[index_key]}
             )
-            decision = decide(
-                RiskInputs(
-                    exchange_now=exchange_now,
-                    data_gate_allowed=required_allowed,
-                    data_gate_blocking=required_blocking,
-                    segment_statuses=segment_statuses,
-                    spot_ltp=last_close,
-                    candidates=candidates,
-                    scores=scores_by_type,
-                    selections=selections_by_type,
-                    active_expiry=universe.expiry,
-                    assessments=assessments_by_type,
-                ),
-                signal_state,
-                risk_settings,
-            )
-            decision_summary = (
-                decision.state,
-                "; ".join(decision.veto_reasons[:2] + decision.wait_reasons[:2]),
-            )
-            if decision_summary != last_decision_summary:
-                logger.info(
-                    "Decision %s | vetoes=%s | waits=%s",
-                    decision.state,
-                    list(decision.veto_reasons[:3]),
-                    list(decision.wait_reasons[:3]),
+            # ----------------------------------------------------------- VX pipeline
+            for vx_signal in vx_engine.update(completed_closes_series):
+                is_new = store.record_vx_signal(vx_signal, exchange_now)
+                logger.warning(
+                    "VX_SIGNAL_DETECTED %s %s %s: expansion %s range %.1f (%.2fx prior mean) "
+                    "confirmation %s close %.1f stop_level %.1f atr %.2f recorded=%s",
+                    vx_signal.signal_id, vx_signal.module, vx_signal.direction,
+                    vx_signal.expansion.start.strftime("%H:%M"), vx_signal.expansion.range,
+                    vx_signal.expansion.range / vx_signal.mean_prior_range,
+                    vx_signal.confirmation.start.strftime("%H:%M"),
+                    vx_signal.confirmation.close, vx_signal.stop_level, vx_signal.atr, is_new,
                 )
-                last_decision_summary = decision_summary
-            review_lines = []
-            for review_type, review in assessments_by_type.items():
-                review_score = scores_by_type.get(review_type)
-                review_selection = selections_by_type.get(review_type)
-                metrics = getattr(getattr(review_selection, "selected", None), "metrics", None) or {}
-                review_lines.append(
-                    f"{review.log_line()} regime={regime.regime} "
-                    + (
-                        f"quality={review_score.normalized_score:.1f}({review_score.band}) "
-                        f"confidence={review_score.coverage_percent:.0f}% "
-                        f"eligible_by_score={review_score.alert_eligible_by_score} "
-                        if review_score is not None else ""
+                if is_new:
+                    pending_vx[vx_signal.signal_id] = vx_signal
+            if pending_vx and not expiry_tradable:
+                suspended = (exchange_now.date(), universe.expiry)
+                if suspended != last_suspended_logged:
+                    logger.error(
+                        "Option selection SUSPENDED: active expiry %s is not tradable at "
+                        "%s and the universe could not be rebuilt yet (%s)",
+                        universe.expiry.isoformat(), exchange_now.isoformat(timespec="seconds"),
+                        universe_manager.last_error or "rebuild pending",
                     )
-                    + f"expiry={universe.expiry.isoformat()} "
-                    f"option_spread={metrics.get('spread_percent')} "
-                    f"quote_age={metrics.get('quote_age_seconds')} "
-                    f"contract={getattr(getattr(review_selection, 'selected', None), 'trading_symbol', 'NONE')} "
-                    + (
-                        "selection=[" + " | ".join(review_selection.reasons[:2])[:300] + "] "
-                        if review_selection is not None and review_selection.selected is None else ""
+                    last_suspended_logged = suspended
+            for vx_id, vx_signal in list(pending_vx.items()):
+                candidate = candidate_for(vx_signal, config.vx.signal_validity_seconds)
+                last_assessment = vx_last.get(vx_id)
+                if candidate.is_expired_as_of(exchange_now):
+                    disposition, why = _unfilled_disposition(last_assessment)
+                    store.finalize_vx_signal(vx_id, disposition, why, exchange_now)
+                    logger.info("VX_SIGNAL_%s %s: %s", disposition, vx_id, why)
+                    pending_vx.pop(vx_id, None)
+                    vx_last.pop(vx_id, None)
+                    last_vx_summary.pop(vx_id, None)
+                    continue
+                active_id = store.active_opportunity_id()
+                if active_id is not None:
+                    why = f"opportunity {active_id} is still ACTIVE; one opportunity at a time"
+                    store.finalize_vx_signal(vx_id, "SKIPPED_ACTIVE", why, exchange_now)
+                    logger.info("VX_SIGNAL_SKIPPED_ACTIVE %s: %s", vx_id, why)
+                    pending_vx.pop(vx_id, None)
+                    continue
+                selection = (
+                    select_contract(
+                        candidate=candidate,
+                        contracts=universe.monitored_contracts,
+                        atm_strike=selection_atm,
+                        strike_interval=universe.strike_interval,
+                        active_expiry=universe.expiry,
+                        quote_views=vx_quote_views,
+                        exchange_now=exchange_now,
+                        settings=vx_option_settings,
                     )
-                    + f"decision={decision.state}"
-                    + (
-                        f" required_move={decision.plan.required_underlying_move:.1f}"
-                        f"({decision.plan.required_move_basis})"
-                        if decision.plan is not None
-                        and decision.plan.required_underlying_move is not None
-                        and decision.option_type == review_type else ""
-                    )
+                    if expiry_tradable else None
                 )
-            # Values tick constantly, so review lines are throttled: logged when the
-            # decision state changes and otherwise at most every 30 seconds.
-            review_state = (decision.state, tuple(sorted(assessments_by_type)))
-            if review_lines and (
-                review_state != last_review_state
-                or last_review_at is None
-                or (exchange_now - last_review_at).total_seconds() >= 30.0
-            ):
-                for line in review_lines:
-                    logger.info("Candidate review %s", line)
-                last_review_state, last_review_at = review_state, exchange_now
-            if decision.actionable:
-                report_opportunity(
-                    decision=decision,
-                    store=store,
-                    signal_state=signal_state,
-                    monitor=monitor,
-                    regime=regime,
-                    candidates=candidates,
-                    scores_by_type=scores_by_type,
-                    selections_by_type=selections_by_type,
-                    spot=last_close,
-                    blocked_alert_keys=blocked_alert_keys,
-                    skip_logged=skip_logged,
-                    entry_metrics=lambda: compute_entry_metrics(
-                        decision, candidates, completed_closes_series,
-                        snapshot.price, config.trading.market_open,
+                assessment = decide_vx(
+                    VXRiskInputs(
+                        exchange_now=exchange_now,
+                        data_gate_allowed=required_allowed,
+                        data_gate_blocking=required_blocking,
+                        segment_statuses=segment_statuses,
+                        spot_ltp=last_close,
+                        signal=vx_signal,
+                        selection=selection,
+                        active_expiry=universe.expiry,
+                        signal_validity_seconds=config.vx.signal_validity_seconds,
                     ),
+                    signal_state,
+                    risk_settings,
                 )
+                vx_last[vx_id] = assessment
+                summary = (
+                    assessment.decision.state, assessment.validation_reasons[:2], assessment.risk_reasons[:2],
+                )
+                if last_vx_summary.get(vx_id) != summary:
+                    logger.info(
+                        "VX decision %s %s | validation=%s | risk=%s", vx_id,
+                        assessment.decision.state, list(assessment.validation_reasons[:3]),
+                        list(assessment.risk_reasons[:3]),
+                    )
+                    last_vx_summary[vx_id] = summary
+                if not assessment.actionable:
+                    continue
+                result = vx_reporting.report_vx_signal(
+                    assessment, vx_signal, selection, last_close, regime.regime,
+                    store, signal_state, config.vx.signal_validity_seconds,
+                )
+                if result.recorded:
+                    plan = assessment.decision.plan
+                    logger.warning(
+                        "OPPORTUNITY %s %s %s recorded ACTIVE: entry=%.2f target=%.2f stop=%.2f "
+                        "underlying_invalidation=%.2f (Telegram alert queued; manual execution only)",
+                        result.opportunity_id, assessment.decision.state,
+                        assessment.decision.contract_symbol, plan.entry_reference_ask,
+                        plan.target_premium, plan.stop_loss_premium, plan.spot_invalidation,
+                    )
+                    monitor.refresh()
+                else:
+                    final = {
+                        vx_reporting.SKIPPED_ACTIVE: "SKIPPED_ACTIVE",
+                        vx_reporting.DUPLICATE: "RISK_BLOCKED",
+                        vx_reporting.LIMIT_REACHED: "RISK_BLOCKED",
+                        vx_reporting.ALERT_BLOCKED: "VALIDATION_REJECTED",
+                    }.get(result.status, "RISK_BLOCKED")
+                    store.finalize_vx_signal(vx_id, final, result.detail, exchange_now)
+                    logger.warning("VX_SIGNAL_%s %s: %s", final, vx_id, result.detail)
+                pending_vx.pop(vx_id, None)
+                vx_last.pop(vx_id, None)
+                last_vx_summary.pop(vx_id, None)
             logger.info(
-                "Pipeline health: gate=%s index_state=%s candles_1m=%d "
-                "forming=%s gaps=%d blocked_instruments=%d frames=%s "
-                "ema20=%s rsi=%s pcr=%s regime=%s candidates=%d "
-                "scores=[%s] chain_premium_coverage=%s",
+                "Pipeline health: gate=%s index_state=%s candles_1m=%d forming=%s gaps=%d "
+                "blocked_instruments=%d frames=%s regime=%s vx_candles_evaluated=%d "
+                "vx_signals=%d (continue=%d reject=%d) vx_pending=%d chain_premium_coverage=%s",
                 allowed,
                 results[index_key].state.value,
                 index_summary["completed_1m"],
@@ -1290,12 +1167,12 @@ def run(config: AppConfig) -> int:
                 index_summary["gap_minutes"],
                 len(blocking),
                 collector.health_snapshot()["stats"]["frames"],
-                "yes" if snapshot.price["ema20"].available else "no",
-                "yes" if snapshot.price["rsi"].available else "no",
-                "yes" if snapshot.chain.pcr.available else "no",
                 regime.regime,
-                len(candidates),
-                "; ".join(score_summaries),
+                vx_engine.counters.evaluated,
+                vx_engine.counters.signals,
+                vx_engine.counters.continue_signals,
+                vx_engine.counters.reject_signals,
+                len(pending_vx),
                 snapshot.chain.coverage["with_premium"],
             )
             if (

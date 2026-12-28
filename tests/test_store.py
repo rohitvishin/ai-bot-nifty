@@ -64,7 +64,7 @@ def db_path(tmp_path):
 
 # ------------------------------------------------------------------ schema
 def test_schema_contains_only_approved_tables_and_guide_columns(store):
-    assert store.schema_version() == SCHEMA_VERSION == 5
+    assert store.schema_version() == SCHEMA_VERSION == 6
     assert set(store.table_names()) <= ALLOWED_TABLES
     assert set(store.table_names()) >= {
         "signals", "signal_events", "notification_events", "daily_state",
@@ -88,7 +88,8 @@ def test_schema_contains_only_approved_tables_and_guide_columns(store):
         "entry_reference", "target_price", "stop_loss_price",
         "opportunity_score", "score_breakdown_json", "market_regime",
         "setup_type", "status", "outcome_at", "observed_premium",
-        "outcome_detail", "exit_reason", "exit_price_basis", "scoring_version"}
+        "outcome_detail", "exit_reason", "exit_price_basis", "scoring_version",
+        "strategy"}
     assert set(store.column_names("daily_state")) == {
         "trading_date", "actual_trade_count", "updated_at"}
     assert set(store.column_names("data_quality_events")) == {
@@ -465,7 +466,7 @@ def test_inspection_helpers_report_sizes(db_path):
     counts = on_disk.row_counts()
     assert set(counts) == {"signals", "signal_events", "notification_events",
                            "opportunity_metrics", "opportunity_context",
-                           "opportunity_excursions",
+                           "opportunity_excursions", "vx_signals", "manual_executions",
                            "daily_state", "data_quality_events", "opportunities"}
     on_disk.close()
     assert OperationalStore(":memory:").size_bytes() is None

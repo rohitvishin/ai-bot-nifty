@@ -27,6 +27,7 @@ COPY notifications ./notifications
 COPY options ./options
 COPY risk ./risk
 COPY signals ./signals
+COPY strategy ./strategy
 COPY scripts ./scripts
 COPY tests ./tests
 

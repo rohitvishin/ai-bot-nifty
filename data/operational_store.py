@@ -39,7 +39,7 @@ import sqlite3
 import threading
 import typing
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 ALLOWED_TABLES = frozenset(
     {
@@ -52,6 +52,8 @@ ALLOWED_TABLES = frozenset(
         "opportunity_metrics",  # entry-quality instrumentation (analysis only)
         "opportunity_context",  # strategy context, exit rules and option quality
         "opportunity_excursions",  # MAE/MFE of underlying and premium
+        "vx_signals",  # every detected VX setup and what became of it (schema v6)
+        "manual_executions",  # optional log of trades the user executed by hand (schema v6)
         "sqlite_sequence",  # SQLite's own AUTOINCREMENT bookkeeping
     }
 )
@@ -386,8 +388,58 @@ _SCHEMA_V5 = (
     )
     """,
 )
+_SCHEMA_V6 = (
+    # Additive migration for the VX strategy: existing rows, ids, constraints and
+    # triggers are untouched; the new column is NULL for every earlier opportunity.
+    "ALTER TABLE opportunities ADD COLUMN strategy TEXT",
+    """
+    CREATE TABLE vx_signals (
+        vx_signal_id TEXT PRIMARY KEY,
+        strategy TEXT NOT NULL DEFAULT 'VX',
+        trading_date TEXT NOT NULL,
+        detected_at TEXT NOT NULL,
+        module TEXT NOT NULL CHECK (module IN ('CONTINUE','REJECT')),
+        direction TEXT NOT NULL CHECK (direction IN ('BULLISH','BEARISH')),
+        expansion_direction TEXT NOT NULL CHECK (expansion_direction IN ('BULLISH','BEARISH')),
+        expansion_start TEXT NOT NULL,
+        expansion_open REAL NOT NULL,
+        expansion_high REAL NOT NULL,
+        expansion_low REAL NOT NULL,
+        expansion_close REAL NOT NULL,
+        confirmation_start TEXT NOT NULL,
+        confirmation_open REAL NOT NULL,
+        confirmation_high REAL NOT NULL,
+        confirmation_low REAL NOT NULL,
+        confirmation_close REAL NOT NULL,
+        atr REAL NOT NULL,
+        mean_prior_range REAL NOT NULL,
+        stop_level REAL NOT NULL,
+        disposition TEXT NOT NULL DEFAULT 'DETECTED' CHECK (disposition IN
+            ('DETECTED','ALERTED','VALIDATION_REJECTED','RISK_BLOCKED',
+             'SKIPPED_ACTIVE','EXPIRED')),
+        disposition_at TEXT NOT NULL,
+        disposition_reason TEXT,
+        opportunity_id TEXT REFERENCES opportunities (opportunity_id)
+    )
+    """,
+    "CREATE INDEX idx_vx_signals_date ON vx_signals (trading_date, disposition)",
+    """
+    CREATE TABLE manual_executions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        opportunity_id TEXT NOT NULL REFERENCES opportunities (opportunity_id),
+        action TEXT NOT NULL CHECK (action IN ('ENTRY','EXIT')),
+        executed_at TEXT NOT NULL,
+        price REAL NOT NULL CHECK (price > 0),
+        quantity INTEGER CHECK (quantity IS NULL OR quantity > 0),
+        note TEXT,
+        recorded_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_manual_exec_opportunity ON manual_executions (opportunity_id)",
+)
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4, 5: _SCHEMA_V5,
+    6: _SCHEMA_V6,
 }
 # Columns callers may supply. Re-entry context and bookkeeping columns are
 # computed by the store itself and cannot be passed in.
@@ -528,6 +580,11 @@ class OpportunityDraft:
     # and the initial MAE/MFE baseline (see EXCURSION_COLUMNS).
     context: typing.Mapping[str, typing.Any] | None = None
     excursion_seed: typing.Mapping[str, typing.Any] | None = None
+    # Strategy name stored on the opportunity (NULL for opportunities created before
+    # schema v6) and, for VX, the detected setup this alert resolves (marked ALERTED
+    # in the same transaction).
+    strategy: str | None = None
+    vx_signal_id: str | None = None
 
 
 def _validate_details(details: typing.Mapping[str, typing.Any] | None) -> str:
@@ -799,8 +856,8 @@ class OperationalStore:
                         "trading_date, direction, trading_symbol, instrument_key, "
                         "strike, expiry, entry_reference, target_price, "
                         "stop_loss_price, opportunity_score, score_breakdown_json, "
-                        "market_regime, setup_type, status, scoring_version) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE',?)",
+                        "market_regime, setup_type, status, scoring_version, strategy) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE',?,?)",
                         (
                             signal_id, created_at, trading_date,
                             f"BUY_{plan.option_type}",
@@ -814,8 +871,17 @@ class OperationalStore:
                             clean_text(opportunity.market_regime),
                             clean_text(decision.setup_type or "UNKNOWN"),
                             clean_text(str(summary.get("scoring_version") or ""), 20) or None,
+                            clean_text(opportunity.strategy, 20) if opportunity.strategy else None,
                         ),
                     )
+                    if opportunity.vx_signal_id:
+                        conn.execute(
+                            "UPDATE vx_signals SET disposition = 'ALERTED', "
+                            "disposition_at = ?, disposition_reason = ?, opportunity_id = ? "
+                            "WHERE vx_signal_id = ? AND disposition = 'DETECTED'",
+                            (created_at, "alert recorded and queued for Telegram",
+                             signal_id, opportunity.vx_signal_id),
+                        )
                     conn.execute(
                         "INSERT INTO notification_events (signal_id, channel, "
                         "idempotency_key, status, attempt_count, message_text, "
@@ -1254,6 +1320,131 @@ class OperationalStore:
                 (updated_at.isoformat(), *clean.values(), opportunity_id),
             )
             return cursor.rowcount == 1
+
+    # ------------------------------------------------------------ VX funnel
+    VX_DISPOSITIONS = (
+        "DETECTED", "ALERTED", "VALIDATION_REJECTED", "RISK_BLOCKED",
+        "SKIPPED_ACTIVE", "EXPIRED",
+    )
+
+    def record_vx_signal(self, signal: typing.Any, detected_at: dt.datetime) -> bool:
+        """Persist a newly DETECTED VX setup. Returns False if it already exists."""
+        x, r = signal.expansion, signal.confirmation
+        try:
+            with self._tx() as conn:
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO vx_signals (vx_signal_id, strategy, trading_date, "
+                    "detected_at, module, direction, expansion_direction, expansion_start, "
+                    "expansion_open, expansion_high, expansion_low, expansion_close, "
+                    "confirmation_start, confirmation_open, confirmation_high, "
+                    "confirmation_low, confirmation_close, atr, mean_prior_range, "
+                    "stop_level, disposition, disposition_at) "
+                    "VALUES (?,'VX',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'DETECTED',?)",
+                    (
+                        signal.signal_id, detected_at.date().isoformat(),
+                        signal.signal_time.isoformat(), signal.module, signal.direction,
+                        signal.expansion_direction, x.start.isoformat(), x.open, x.high,
+                        x.low, x.close, r.start.isoformat(), r.open, r.high, r.low, r.close,
+                        float(signal.atr), float(signal.mean_prior_range),
+                        float(signal.stop_level), detected_at.isoformat(),
+                    ),
+                )
+                return cursor.rowcount == 1
+        except sqlite3.Error as exc:
+            raise StoreError(f"could not record VX signal: {exc}") from exc
+
+    def finalize_vx_signal(
+        self, vx_signal_id: str, disposition: str, reason: str, at: dt.datetime,
+    ) -> bool:
+        """Move a DETECTED setup to its final disposition (once). False if already final."""
+        if disposition not in self.VX_DISPOSITIONS or disposition == "DETECTED":
+            raise StoreError(f"invalid final VX disposition {disposition!r}")
+        try:
+            with self._tx() as conn:
+                cursor = conn.execute(
+                    "UPDATE vx_signals SET disposition = ?, disposition_at = ?, "
+                    "disposition_reason = ? WHERE vx_signal_id = ? AND disposition = 'DETECTED'",
+                    (disposition, at.isoformat(), clean_text(reason, 500), vx_signal_id),
+                )
+                return cursor.rowcount == 1
+        except sqlite3.Error as exc:
+            raise StoreError(f"could not finalize VX signal: {exc}") from exc
+
+    def get_vx_signal(self, vx_signal_id: str) -> dict[str, typing.Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM vx_signals WHERE vx_signal_id = ?", (vx_signal_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def pending_vx_signals(self) -> list[dict[str, typing.Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM vx_signals WHERE disposition = 'DETECTED' ORDER BY detected_at"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def vx_signals_for_date(self, trading_date: dt.date) -> list[dict[str, typing.Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM vx_signals WHERE trading_date = ? ORDER BY detected_at",
+                (trading_date.isoformat(),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def vx_funnel(self, trading_date: dt.date | None = None) -> dict[str, typing.Any]:
+        """Separate counters for the VX lifecycle (optionally for one trading date)."""
+        where, args = ("", ())
+        if trading_date is not None:
+            where, args = (" WHERE trading_date = ?", (trading_date.isoformat(),))
+        funnel: dict[str, typing.Any] = {}
+        with self._lock:
+            counts = dict(self._conn.execute(
+                "SELECT disposition, COUNT(*) FROM vx_signals" + where + " GROUP BY disposition",
+                args,
+            ).fetchall())
+            funnel["detected"] = sum(counts.values())  # every setup ever detected
+            funnel["pending"] = int(counts.get("DETECTED", 0))  # not yet resolved
+            for name in self.VX_DISPOSITIONS:
+                if name != "DETECTED":
+                    funnel[name.lower()] = int(counts.get(name, 0))
+            opp_where = " WHERE strategy = 'VX'" + (" AND trading_date = ?" if trading_date else "")
+            outcomes = dict(self._conn.execute(
+                "SELECT status, COUNT(*) FROM opportunities" + opp_where + " GROUP BY status", args,
+            ).fetchall())
+            funnel["opportunity_outcomes"] = {k: int(v) for k, v in outcomes.items()}
+            funnel["alerts_sent"] = int(self._conn.execute(
+                "SELECT COUNT(*) FROM notification_events n JOIN opportunities o "
+                "ON o.opportunity_id = n.signal_id WHERE o.strategy = 'VX' "
+                "AND n.idempotency_key LIKE 'alert:%' AND n.status = 'DELIVERED'"
+                + (" AND o.trading_date = ?" if trading_date else ""), args,
+            ).fetchone()[0])
+            funnel["manual_executions"] = int(self._conn.execute(
+                "SELECT COUNT(*) FROM manual_executions m JOIN opportunities o "
+                "ON o.opportunity_id = m.opportunity_id WHERE o.strategy = 'VX' AND m.action = 'ENTRY'"
+                + (" AND o.trading_date = ?" if trading_date else ""), args,
+            ).fetchone()[0])
+        return funnel
+
+    def record_manual_execution(
+        self, opportunity_id: str, action: str, executed_at: dt.datetime, price: float,
+        quantity: int | None = None, note: str | None = None,
+    ) -> int:
+        """Optional: log a trade the user executed by hand. Never contacts a broker."""
+        if self.get_opportunity(opportunity_id) is None:
+            raise StoreError(f"unknown opportunity {opportunity_id!r}")
+        try:
+            with self._tx() as conn:
+                cursor = conn.execute(
+                    "INSERT INTO manual_executions (opportunity_id, action, executed_at, "
+                    "price, quantity, note, recorded_at) VALUES (?,?,?,?,?,?,?)",
+                    (opportunity_id, action, executed_at.isoformat(), float(price),
+                     quantity, clean_text(note, 200) if note else None,
+                     dt.datetime.now(dt.timezone.utc).isoformat()),
+                )
+                return int(cursor.lastrowid)
+        except sqlite3.Error as exc:
+            raise StoreError(f"could not record manual execution: {exc}") from exc
 
     def finalize_opportunity(
         self,

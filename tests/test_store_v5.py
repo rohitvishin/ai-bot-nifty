@@ -65,7 +65,7 @@ def test_v4_database_migrates_to_v5_without_losing_anything(tmp_path):
 
     migrated = OperationalStore(path)
     try:
-        assert migrated.schema_version() == 5
+        assert migrated.schema_version() == 6  # v4 -> v5 -> v6 (VX tables are additive)
         assert {"opportunity_context", "opportunity_excursions"} <= set(migrated.table_names())
         old = migrated.get_opportunity("SIG-OLD")
         assert old["status"] == "STOP_LOSS_HIT" and old["opportunity_score"] == 88.9

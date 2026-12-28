@@ -1,64 +1,67 @@
-# NIFTY CE/PE Signal Engine
+# NIFTY Options Signal Engine - VX strategy
+Python NIFTY 50 intraday CE/PE opportunity detector with Telegram alerts. Upstox
+market data. **Alert-only: the engine never places, modifies or closes a broker
+order; every trade is executed manually by you.**
 
-Python-based NIFTY 50 intraday CE/PE opportunity detector with Telegram
-alerts. Upstox market data, manual execution only. This repository follows
-the phased implementation contract in
-`../DEVELOPER_README_NIFTY_CE_PE_SIGNAL_ENGINE.md`.
+**Active strategy: VX (volatility-expansion state machine).** It is the only strategy
+that generates signals. The previous breakout/retest, scoring-v2 and multi-timeframe
+paths are no longer wired into the live loop (their modules remain in the repository
+as unused legacy code, together with their unit tests, so historical records stay
+interpretable; `opportunities.strategy` is NULL for those rows and `VX` for new ones).
 
-**Current status: Phase 11 complete (Telegram notifications and opportunity tracking).**
-Phases 1-11 are implemented and tested. Phase 11 adds persisted, retry-safe
-Telegram alerts; every reported opportunity is saved with its original entry,
-premium target and stop-loss; ACTIVE opportunities are monitored on the live
-option premium (LTP) and produce exactly one TARGET_HIT / STOP_LOSS_HIT
-notification, or are closed by time at the end-of-day cutoff. Monitoring and
-delivery resume after a restart. Trigger price source: the contract's LTP
-from the shared Upstox feed; stale or pre-alert prices never trigger.
-Only one opportunity can be ACTIVE at a time, across CE/PE and every strike:
-a new signal is skipped (log `SIGNAL_SKIPPED_ACTIVE_OPPORTUNITY`, with the active
-signal id) until the active one reaches a terminal status (TARGET_HIT,
-STOP_LOSS_HIT, CLOSED_BY_TIME or MANUAL_REVIEW). The check reads SQLite and runs
-inside the recording transaction, so it survives restarts and cannot be raced.
-Entry-quality instrumentation (analysis only, since schema v4): each opportunity gets
-one `opportunity_metrics` row with its market leg, EMA20/ATR distances, breakout
-extension, re-entry context and, at the outcome, duration, NIFTY price and
-whether the breakout level was reclaimed. Nothing in it affects a signal; values
-that cannot be measured are NULL, and opportunities from before v4 have no row.
-Exact definitions are in `signals/entry_metrics.py`.
-Earlier phases: Upstox REST authentication and NIFTY
-instrument mapping, the protobuf v3 market-data feed collector with reconnect
-and staleness handling, in-memory 1m candles with derived 5m/15m series and
-the data-quality gate, pure feature functions with availability metadata,
-the deterministic market-regime classifier with hysteresis, the directional
-setup engine with explicit triggers/invalidation/expiry, and the explainable
-CE/PE opportunity-scoring engine with proportional components, documented
-configurable weights/bands/thresholds (scoring v2, below).
-Option-contract selection, risk decisioning and Telegram remain future
-phases.
+## VX rules (frozen research parameters, `strategy/vx.py`)
+On each completed 1-minute NIFTY candle `X` (never an incomplete one):
+1. **Expansion**: range(X) >= 2.0 x the mean range of the 10 candles before X; X's high
+   (low) breaks the highest high (lowest low) of those 10; X closes in its outer third
+   (close location >= 2/3 up, <= 1/3 down). X must start at 09:30 or later and the
+   confirmation candle must start no later than 14:45.
+2. **Next completed candle R decides** (CONTINUE is tested first, so one expansion can
+   never signal both ways):
+   - **CONTINUE** - R closes beyond X's close in the expansion direction and never
+     retraces past X's midpoint: signal in the expansion direction.
+   - **REJECT / fade** - R closes back through X's midpoint, or sweeps X's extreme and
+     closes in the opposite half of its own range: signal in the opposite direction.
+   - **NO SIGNAL** - anything else; the setup is discarded.
+3. **Underlying invalidation (stop)**: CONTINUE = X midpoint -/+ 0.25 ATR; REJECT = the
+   extreme of X and R +/- 0.25 ATR. ATR is Wilder(14). The stop distance is clamped to
+   1-4 ATR (widened to 1 ATR when tighter; the signal is skipped when farther than 4 ATR).
+4. Bullish -> BUY CE, bearish -> BUY PE, same active expiry. The parameters are constants in
+   `VXSettings` and deliberately not configurable.
 
-## Strategy context and scoring v2
+### Option premium plan (never index points translated into premium)
+`stop premium = ask - |delta| x (spot - VX stop)`, `target premium = ask + 2 x (ask - stop premium)`:
+a 2R target on the PREMIUM risk, from the contract's feed delta. If the ask, a reliable delta or a
+positive stop premium is unavailable the alert is **blocked** and the reason is stored. Contract
+validation (spread, depth, volume/OI, quote freshness, expiry) is the existing infrastructure; the old
+"falling premium contradicts the setup" rule is switched off for VX.
 
-Before an opportunity is eligible, `intelligence/strategy_assessment.py` measures:
-market structure and remaining room (`market_structure.py`: swing, previous-session,
-opening-range and session levels merged into zones), leg maturity
-(`leg_maturity.py`: FRESH / DEVELOPING / MATURE / EXHAUSTED, never a single
-threshold), 5m/15m alignment (`mtf_context.py`, seeded from Upstox history at start)
-and breakout quality (`breakout_quality.py`). Hard rejections: exhausted leg with
-evidence, reclaimed breakout level, counter-regime breakout continuation, room below
-the minimum, and room too short for the option target. Missing critical inputs
-(structure, higher timeframes, breakout, leg, room, option) make an opportunity
-ineligible; they are never treated as neutral.
+### Risk controls kept from the existing engine
+Data-quality gate, segment open, trading hours and `RISK_LAST_ENTRY_TIME`, `MAX_DAILY_TRADES`
+(default 2 - VX can produce more setups than that per day), expiry tradable, spot-drift "do not chase",
+cost-adjusted `RISK_MIN_REWARD_RISK` (default 1.3: roughly an underlying stop of >= 12 points at delta 0.5
+with the default cost model - tighter VX stops are blocked), `RISK_MAX_LOSS_PER_TRADE`, duplicate and
+averaging-down protection, and the **one-active-opportunity lock** (checked inside the recording
+transaction). A VX signal is valid for `VX_SIGNAL_VALIDITY_SECONDS` (default 120) after its confirmation candle.
 
-Scoring v2 is points out of 100 with no renormalisation (VWAP removed: the spot
-feed has no traded volume). Signal quality and data confidence are separate numbers.
-Bands: HIGH >= 85, GOOD >= 75, FAIR >= 60, LOW. Scores from v1 are distinguishable by
-`opportunities.scoring_version` (NULL for v1 rows).
+### Lifecycle and tracking
+Every detected setup is stored in `vx_signals` with its expansion and confirmation candle OHLC and a
+final disposition: `ALERTED`, `VALIDATION_REJECTED` (no valid contract/quote/premium plan, stop outside
+the clamp, expired signal), `RISK_BLOCKED`, `SKIPPED_ACTIVE` (lock) or `EXPIRED`. Alerts, outcomes and
+optional manual trades are tracked separately:
+```
+docker compose exec engine python scripts/vx_funnel.py --date 2026-12-28
+docker compose exec engine python scripts/record_manual_trade.py --opportunity <Signal ID> --action ENTRY --price 101.5 --quantity 65
+```
+Exits are tracked by the existing monitor: first of premium target (bid), premium stop (bid) or the
+NIFTY trading through the stored underlying invalidation level; the rest of the day closes `CLOSED_BY_TIME`.
+MAE/MFE are stored in `opportunity_excursions`.
 
-Exit rules (alert and tracker share them): the first of target premium, stop premium,
-underlying invalidation trading, or a completed 1m candle closing back through the
-broken level ends the opportunity; `exit_reason` and `exit_price_basis` (option BID,
-or an explicit LTP fallback) are stored. MAE/MFE of the underlying and the premium
-are stored in `opportunity_excursions`; strategy context and option-quote facts in
-`opportunity_context` (schema v5, additive migration; a `.bak-v4` copy is taken).
+### Historical replay (underlying points only, never option P&L)
+```
+python scripts/vx_replay.py --fixture tests/fixtures/nifty_2026-12-28_1m.json --date 2026-12-28
+```
+reproduces the frozen research result for 2026-12-28: 8 signals, 2 blocked by the position lock, 6 executed
+(3 targets, 3 stops), +98.2 underlying points. See `docs/VX_CONVERSION_PLAN.md` for the architecture review.
 
 ## Option expiry and universe refresh
 
@@ -289,7 +292,8 @@ scoring -> contract selection -> risk gates -> signal -> Telegram.
 | MARKET_OPEN | no | 09:15 | Exchange open (HH:MM) |
 | MARKET_CLOSE | no | 15:30 | Exchange close (HH:MM) |
 | MAX_DAILY_TRADES | no | 2 | Max actionable signals per day |
-| ALERT_SCORE_THRESHOLD | no | 75 | Alert eligibility score threshold |
+| VX_SIGNAL_VALIDITY_SECONDS | no | 120 | How long after its confirmation candle a VX signal may still raise an alert (30-600) |
+| ALERT_SCORE_THRESHOLD | no | 75 | UNUSED since the VX conversion (VX has no score); safe to leave in `.env` |
 | OPERATIONAL_DB_PATH | no | operational.sqlite3 | SQLite operational store path |
 | LOG_LEVEL | no | INFO | Application log level |
 | LOG_DIR | no | logs | Log directory |
@@ -330,7 +334,7 @@ scoring -> contract selection -> risk gates -> signal -> Telegram.
 | LEG_MAX_RETRACEMENT | no | 0.5 | Pullback (fraction of the prior swing) kept inside the leg, so a retest does not restart it. 0 = plain zigzag |
 | MTF_MIN_CANDLES / MTF_MAX_AGE_CANDLES / MTF_ALLOW_COUNTER_CONTINUATION | no | 55 / 3 / false | 5m/15m readiness and counter-regime policy |
 | BREAKOUT_WEAK_BODY_ATR / BREAKOUT_LATE_SECONDS / BREAKOUT_LATE_EXTENSION_ATR | no | 0.35 / 900 / 1.5 | Breakout quality thresholds |
-| HISTORY_SEED_ENABLED / HISTORY_SEED_LOOKBACK_DAYS | no | true / 10 | Seed 5m/15m candles from Upstox history at start |
+| HISTORY_SEED_ENABLED / HISTORY_SEED_LOOKBACK_DAYS | no | true / 10 | UNUSED since the VX conversion (no higher-timeframe seeding); safe to leave in `.env` |
 | OPTION_LTP_MISMATCH_PERCENT | no | 3.0 | LTP this far outside bid/ask raises a caution (not a rejection) |
 | SCORE_MIN_OPTION_CONTRACTS | no | 5 | Premium-change contracts per direction side |
 | OPTION_STRIKE_OFFSETS | no | 0,1 | ATM-relative strike offsets (positive = OTM) |
@@ -364,6 +368,13 @@ scoring -> contract selection -> risk gates -> signal -> Telegram.
 | OPPORTUNITY_MAX_PRICE_AGE_SECONDS | no | 30 | Older price observations never trigger an outcome |
 | STORE_EVENT_RETENTION_DAYS | no | 30 | Retention for data-quality events, delivered notifications, closed-signal events |
 | STORE_SIGNAL_RETENTION_DAYS | no | 365 | Retention for closed signal records and daily counters |
+
+
+**Variables no longer used by the live pipeline (kept so an existing `.env` still loads):** every `SCORE_*`,
+`SETUP_*`, `STRUCT_*`, `ROOM_*`, `LEG_*`, `MTF_*`, `BREAKOUT_*`, `HISTORY_SEED_*`, `REGIME_*` setting and
+`ALERT_SCORE_THRESHOLD` configured the old strategy. They are validated but ignored. Still active: Upstox/Telegram,
+trading hours, `MAX_DAILY_TRADES`, feed and data-quality settings, `OPTION_*` contract rules, `RISK_*` limits,
+`OPPORTUNITY_*` monitoring and `VX_SIGNAL_VALIDITY_SECONDS`.
 
 ## Telegram lifecycle notices
 

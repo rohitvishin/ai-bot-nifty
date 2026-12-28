@@ -240,6 +240,15 @@ class MonitoringConfig:
 
 
 @dataclass(frozen=True)
+class VXConfig:
+    """Operational VX settings. The strategy parameters themselves (10-candle
+    lookback, 2.0x expansion, outer third, 0.25 ATR buffer, 1-4 ATR stop clamp,
+    09:30-14:45 window) are frozen research constants in `strategy.vx.VXSettings`
+    and are deliberately NOT configurable."""
+    signal_validity_seconds: float
+
+
+@dataclass(frozen=True)
 class AppConfig:
     upstox: UpstoxConfig
     telegram: TelegramConfig
@@ -251,6 +260,7 @@ class AppConfig:
     setup: SetupConfig
     scoring: ScoringConfig
     strategy: StrategyConfig
+    vx: VXConfig
     options: OptionsConfig
     risk: RiskConfig
     store: StoreConfig
@@ -286,6 +296,8 @@ class AppConfig:
             "setup_lookback_candles": self.setup.lookback_candles,
             "setup_expiry_minutes": self.setup.expiry_minutes,
             "score_alert_threshold": self.scoring.alert_threshold,
+            "active_strategy": "VX",
+            "vx_signal_validity_seconds": self.vx.signal_validity_seconds,
             "scoring_version": "2.0",
             "strategy_room_min_ratio": self.strategy.room_min_ratio,
             "strategy_mtf_allow_counter_continuation": self.strategy.mtf_allow_counter_continuation,
@@ -709,6 +721,11 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
             ),
             min_option_contracts=_env_int(
                 env, "SCORE_MIN_OPTION_CONTRACTS", default=5, minimum=1, maximum=50
+            ),
+        ),
+        vx=VXConfig(
+            signal_validity_seconds=_env_float(
+                env, "VX_SIGNAL_VALIDITY_SECONDS", default=120.0, minimum=30.0, maximum=600.0,
             ),
         ),
         strategy=StrategyConfig(
