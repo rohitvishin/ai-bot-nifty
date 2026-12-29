@@ -240,11 +240,11 @@ class MonitoringConfig:
 
 
 @dataclass(frozen=True)
-class VXConfig:
-    """Operational VX settings. The strategy parameters themselves (10-candle
-    lookback, 2.0x expansion, outer third, 0.25 ATR buffer, 1-4 ATR stop clamp,
-    09:30-14:45 window) are frozen research constants in `strategy.vx.VXSettings`
-    and are deliberately NOT configurable."""
+class M1Config:
+    """Operational M1-CONF settings. The strategy rules themselves (EMA20, ATR14,
+    2 ATR stretch, wick and close-zone thresholds, 25 session bars, setup+2..+5
+    window, 0.25 ATR buffer, 1-4 ATR clamp, 10-bar cooldown, 5-session warm-up) are
+    constants in `strategy.m1_conf.M1Settings` and are deliberately NOT configurable."""
     signal_validity_seconds: float
 
 
@@ -260,7 +260,7 @@ class AppConfig:
     setup: SetupConfig
     scoring: ScoringConfig
     strategy: StrategyConfig
-    vx: VXConfig
+    m1: M1Config
     options: OptionsConfig
     risk: RiskConfig
     store: StoreConfig
@@ -297,7 +297,7 @@ class AppConfig:
             "setup_expiry_minutes": self.setup.expiry_minutes,
             "score_alert_threshold": self.scoring.alert_threshold,
             "active_strategy": "VX",
-            "vx_signal_validity_seconds": self.vx.signal_validity_seconds,
+            "m1_signal_validity_seconds": self.m1.signal_validity_seconds,
             "scoring_version": "2.0",
             "strategy_room_min_ratio": self.strategy.room_min_ratio,
             "strategy_mtf_allow_counter_continuation": self.strategy.mtf_allow_counter_continuation,
@@ -723,9 +723,9 @@ def load_config(env: typing.Mapping[str, str] | None = None) -> AppConfig:
                 env, "SCORE_MIN_OPTION_CONTRACTS", default=5, minimum=1, maximum=50
             ),
         ),
-        vx=VXConfig(
+        m1=M1Config(
             signal_validity_seconds=_env_float(
-                env, "VX_SIGNAL_VALIDITY_SECONDS", default=120.0, minimum=30.0, maximum=600.0,
+                env, "M1_SIGNAL_VALIDITY_SECONDS", default=120.0, minimum=30.0, maximum=600.0,
             ),
         ),
         strategy=StrategyConfig(

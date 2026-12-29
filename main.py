@@ -3,9 +3,10 @@
 NIFTY options signal engine. ALERT-ONLY: it never places, modifies or closes
 broker orders; every trade is executed manually by the user.
 
-The only active strategy is VX (volatility-expansion state machine,
-`strategy/vx.py`). The previous breakout/retest, scoring and multi-timeframe
-paths are no longer wired into the live loop.
+The only active strategy on this branch is M1-CONF (`strategy/m1_conf.py`: a
+one-minute stretch-reversal setup with two-close confirmation). VX and the earlier
+breakout/retest, scoring and multi-timeframe paths are not imported or executed by
+the live loop.
 """
 
 from __future__ import annotations
@@ -79,10 +80,11 @@ from notifications.message_formatter import (
     format_alert,
 )
 from notifications.telegram_bot import TelegramClient
+from risk.m1_decision import M1Assessment, M1RiskInputs, decide_m1
 from risk.risk_manager import risk_settings_from_config
-from risk.vx_decision import VXAssessment, VXRiskInputs, decide_vx
-from signals import vx_reporting
-from strategy.vx import VXEngine, VXSignal, candidate_for
+from signals import m1_reporting
+from signals.m1_runner import M1Runner, candidate_for
+from strategy.m1_conf import M1Signal
 from signals.opportunity_context import build_opportunity_context
 from signals.opportunity_monitor import OpportunityMonitor, monitor_settings_from_config
 from signals.signal_manager import SqliteSignalState
@@ -352,7 +354,7 @@ def compute_entry_metrics(
     price_features: Mapping[str, Any],
     session_open: str,
 ) -> dict[str, Any] | None:
-    """LEGACY (breakout/retest era): not called by the live VX loop; kept so historical
+    """LEGACY (breakout/retest era): not called by the live M1-CONF loop; kept so historical
     records and their tests remain verifiable. Entry-quality metrics; None on any failure."""
     try:
         candidate = next(
@@ -427,8 +429,8 @@ def report_opportunity(
     skip_logged: set[tuple[str, str]] | None = None,
     entry_metrics: Callable[[], Mapping[str, Any] | None] | None = None,
 ) -> bool:
-    """LEGACY (scored breakout/retest alerts): not called by the live VX loop, which uses
-    `signals.vx_reporting.report_vx_signal`. Retained for historical-record tests.
+    """LEGACY (scored breakout/retest alerts): not called by the live M1-CONF loop, which
+    uses `signals.m1_reporting.report_m1_signal`. Retained for historical-record tests.
 
     Build the alert, persist signal + ACTIVE opportunity + PENDING alert.
 
@@ -516,15 +518,20 @@ def report_opportunity(
     return recorded
 
 
-def _unfilled_disposition(last: "VXAssessment | None") -> tuple[str, str]:
-    """Final disposition of a VX setup whose validity window ended without an alert."""
+def _unfilled_disposition(last: "M1Assessment | None") -> tuple[str, str]:
+    """Final status of a confirmed M1-CONF signal whose validity ended without an alert.
+
+    EXPIRED is reserved for setups whose confirmation window elapsed, so a signal
+    that ran out of validity is a validation failure (signal freshness is a
+    validation check) unless a risk check was what blocked it.
+    """
     if last is None:
-        return "EXPIRED", "validity window ended before the setup could be evaluated"
+        return "VALIDATION_REJECTED", "signal validity ended before it could be evaluated"
     if last.validation_reasons:
         return "VALIDATION_REJECTED", "; ".join(last.validation_reasons[:3])
     if last.risk_reasons:
         return "RISK_BLOCKED", "; ".join(last.risk_reasons[:3])
-    return "EXPIRED", "validity window ended before an alert could be recorded"
+    return "VALIDATION_REJECTED", "signal validity ended before an alert could be recorded"
 def store_status(config: AppConfig) -> int:
     """Print operational-store health: schema, tables, counters, size."""
     try:
@@ -542,6 +549,8 @@ def store_status(config: AppConfig) -> int:
         print(f"pending_notifications: {len(store.pending_notifications())}")
         print(f"notification_counts: {store.notification_counts()}")
         print(f"opportunity_counts: {store.opportunity_counts()}")
+        print(f"m1_funnel_today: {store.m1_funnel(today)}")
+        print(f"m1_funnel_all: {store.m1_funnel()}")
         for row in store.active_opportunities():
             print(
                 f"  ACTIVE {row['opportunity_id']} {row['direction']} "
@@ -703,11 +712,6 @@ def run(config: AppConfig) -> int:
             quote_lookup=lambda _key: None, age_lookup=lambda _key: None,
         )
         resumed = monitor.refresh()
-        for stale_vx in store.pending_vx_signals():
-            store.finalize_vx_signal(
-                stale_vx['vx_signal_id'], 'EXPIRED',
-                'engine restarted before the setup was resolved', exchange_clock(),
-            )
         extra_keys = sorted(monitor.active_instrument_keys() - set(keys))
         logger.info(
             "Restart recovery: resuming %d ACTIVE opportunities "
@@ -796,10 +800,18 @@ def run(config: AppConfig) -> int:
         regime_classifier = MarketRegimeClassifier(regime_thresholds)
         last_five_minute_start: dt.datetime | None = None
         last_regime_label: str | None = None
-        vx_engine = VXEngine()
-        pending_vx: dict[str, VXSignal] = {}
-        vx_last: dict[str, VXAssessment] = {}
-        last_vx_summary: dict[str, tuple] = {}
+        # M1-CONF: restore armed setups, cooldowns and undecided signals from SQLite,
+        # then load >= 5 prior sessions of 1-minute history for EMA20/ATR14 (D9).
+        m1_runner = M1Runner(
+            store, rest, index_key, config.trading.timezone,
+            config.trading.market_open, config.trading.market_close, exchange_clock(),
+        )
+        m1_runner.load_history(exchange_clock())
+        pending_m1: dict[str, M1Signal] = {
+            s.signal_id: s for s in m1_runner.restored_pending()
+        }
+        m1_last: dict[str, M1Assessment] = {}
+        last_m1_summary: dict[str, tuple] = {}
         last_selection_atm: float | None = None
         last_expiry_status: tuple | None = None
         last_suspended_logged: tuple | None = None
@@ -840,9 +852,10 @@ def run(config: AppConfig) -> int:
                 len(protected), len(desired),
             )
         option_settings = option_settings_from_config(config)
-        # VX has no premium-direction confirmation: the 'falling premium contradicts the
-        # setup' contract rule belonged to the old strategy and is switched off here.
-        vx_option_settings = dataclasses.replace(option_settings, require_premium_confirmation=False)
+        # M1-CONF has no premium-direction rule: the 'falling premium contradicts the
+        # setup' contract filter belonged to the breakout strategy and stays off (as for
+        # VX), so no filter outside the documented M1-CONF rules is applied.
+        m1_option_settings = dataclasses.replace(option_settings, require_premium_confirmation=False)
         risk_settings = risk_settings_from_config(config)
         signal_state = SqliteSignalState(store, config.trading.max_daily_trades)
         last_index_state: str | None = None
@@ -984,8 +997,8 @@ def run(config: AppConfig) -> int:
                     else None
                 )
             )
-            # No prior-quote history is passed: VX does not use premium direction as a filter.
-            vx_quote_views = build_quote_views(
+            # No prior-quote history is passed: M1-CONF does not use premium direction.
+            m1_quote_views = build_quote_views(
                 option_keys,
                 quote_lookup=collector.quote,
                 age_lookup=collector.quote_age_seconds,
@@ -1047,21 +1060,21 @@ def run(config: AppConfig) -> int:
             required_allowed, required_blocking = data_gate(
                 {index_key: results[index_key]}
             )
-            # ----------------------------------------------------------- VX pipeline
-            for vx_signal in vx_engine.update(completed_closes_series):
-                is_new = store.record_vx_signal(vx_signal, exchange_now)
+            # ------------------------------------------------------ M1-CONF pipeline
+            for m1_signal in m1_runner.poll(
+                index_builder.candles("1m"), exchange_now, hold=bool(pending_m1)
+            ):
                 logger.warning(
-                    "VX_SIGNAL_DETECTED %s %s %s: expansion %s range %.1f (%.2fx prior mean) "
-                    "confirmation %s close %.1f stop_level %.1f atr %.2f recorded=%s",
-                    vx_signal.signal_id, vx_signal.module, vx_signal.direction,
-                    vx_signal.expansion.start.strftime("%H:%M"), vx_signal.expansion.range,
-                    vx_signal.expansion.range / vx_signal.mean_prior_range,
-                    vx_signal.confirmation.start.strftime("%H:%M"),
-                    vx_signal.confirmation.close, vx_signal.stop_level, vx_signal.atr, is_new,
+                    "M1_SIGNAL_CONFIRMED %s %s: setup %s low %.1f high %.1f, confirmation %s "
+                    "close %.1f, stop %.1f (raw %.1f, %.2f ATR), atr %.2f",
+                    m1_signal.signal_id, m1_signal.direction,
+                    m1_signal.setup.candle.start.strftime("%H:%M"), m1_signal.setup.candle.low,
+                    m1_signal.setup.candle.high, m1_signal.confirmation.start.strftime("%H:%M"),
+                    m1_signal.confirmation.close, m1_signal.stop_level, m1_signal.raw_stop,
+                    m1_signal.stop_distance_atr, m1_signal.atr,
                 )
-                if is_new:
-                    pending_vx[vx_signal.signal_id] = vx_signal
-            if pending_vx and not expiry_tradable:
+                pending_m1[m1_signal.signal_id] = m1_signal
+            if pending_m1 and not expiry_tradable:
                 suspended = (exchange_now.date(), universe.expiry)
                 if suspended != last_suspended_logged:
                     logger.error(
@@ -1071,23 +1084,25 @@ def run(config: AppConfig) -> int:
                         universe_manager.last_error or "rebuild pending",
                     )
                     last_suspended_logged = suspended
-            for vx_id, vx_signal in list(pending_vx.items()):
-                candidate = candidate_for(vx_signal, config.vx.signal_validity_seconds)
-                last_assessment = vx_last.get(vx_id)
+            for m1_id, m1_signal in list(pending_m1.items()):
+                candidate = candidate_for(m1_signal, config.m1.signal_validity_seconds)
+                last_assessment = m1_last.get(m1_id)
                 if candidate.is_expired_as_of(exchange_now):
                     disposition, why = _unfilled_disposition(last_assessment)
-                    store.finalize_vx_signal(vx_id, disposition, why, exchange_now)
-                    logger.info("VX_SIGNAL_%s %s: %s", disposition, vx_id, why)
-                    pending_vx.pop(vx_id, None)
-                    vx_last.pop(vx_id, None)
-                    last_vx_summary.pop(vx_id, None)
+                    store.finalize_m1_signal(m1_id, disposition, why, exchange_now)
+                    logger.info("M1_SIGNAL_%s %s: %s", disposition, m1_id, why)
+                    pending_m1.pop(m1_id, None)
+                    m1_last.pop(m1_id, None)
+                    last_m1_summary.pop(m1_id, None)
                     continue
                 active_id = store.active_opportunity_id()
                 if active_id is not None:
                     why = f"opportunity {active_id} is still ACTIVE; one opportunity at a time"
-                    store.finalize_vx_signal(vx_id, "SKIPPED_ACTIVE", why, exchange_now)
-                    logger.info("VX_SIGNAL_SKIPPED_ACTIVE %s: %s", vx_id, why)
-                    pending_vx.pop(vx_id, None)
+                    store.finalize_m1_signal(m1_id, "SKIPPED_ACTIVE", why, exchange_now)
+                    logger.info("M1_SIGNAL_SKIPPED_ACTIVE %s: %s", m1_id, why)
+                    pending_m1.pop(m1_id, None)
+                    m1_last.pop(m1_id, None)
+                    last_m1_summary.pop(m1_id, None)
                     continue
                 selection = (
                     select_contract(
@@ -1096,45 +1111,49 @@ def run(config: AppConfig) -> int:
                         atm_strike=selection_atm,
                         strike_interval=universe.strike_interval,
                         active_expiry=universe.expiry,
-                        quote_views=vx_quote_views,
+                        quote_views=m1_quote_views,
                         exchange_now=exchange_now,
-                        settings=vx_option_settings,
+                        settings=m1_option_settings,
                     )
                     if expiry_tradable else None
                 )
-                assessment = decide_vx(
-                    VXRiskInputs(
+                assessment = decide_m1(
+                    M1RiskInputs(
                         exchange_now=exchange_now,
                         data_gate_allowed=required_allowed,
                         data_gate_blocking=required_blocking,
                         segment_statuses=segment_statuses,
                         spot_ltp=last_close,
-                        signal=vx_signal,
+                        signal=m1_signal,
                         selection=selection,
                         active_expiry=universe.expiry,
-                        signal_validity_seconds=config.vx.signal_validity_seconds,
+                        signal_validity_seconds=config.m1.signal_validity_seconds,
                     ),
                     signal_state,
                     risk_settings,
                 )
-                vx_last[vx_id] = assessment
+                m1_last[m1_id] = assessment
                 summary = (
-                    assessment.decision.state, assessment.validation_reasons[:2], assessment.risk_reasons[:2],
+                    assessment.decision.state, assessment.validation_reasons[:2],
+                    assessment.risk_reasons[:2],
                 )
-                if last_vx_summary.get(vx_id) != summary:
+                if last_m1_summary.get(m1_id) != summary:
                     logger.info(
-                        "VX decision %s %s | validation=%s | risk=%s", vx_id,
+                        "M1 decision %s %s | validation=%s | risk=%s", m1_id,
                         assessment.decision.state, list(assessment.validation_reasons[:3]),
                         list(assessment.risk_reasons[:3]),
                     )
-                    last_vx_summary[vx_id] = summary
+                    last_m1_summary[m1_id] = summary
                 if not assessment.actionable:
                     continue
-                result = vx_reporting.report_vx_signal(
-                    assessment, vx_signal, selection, last_close, regime.regime,
-                    store, signal_state, config.vx.signal_validity_seconds,
+                result = m1_reporting.report_m1_signal(
+                    assessment, m1_signal, selection, last_close, regime.regime,
+                    store, signal_state, config.m1.signal_validity_seconds,
                 )
                 if result.recorded:
+                    # The store marked the setup ALERTED and started the cooldown in the
+                    # same transaction as the alert (P3); mirror it in the engine state.
+                    m1_runner.note_alert(m1_signal)
                     plan = assessment.decision.plan
                     logger.warning(
                         "OPPORTUNITY %s %s %s recorded ACTIVE: entry=%.2f target=%.2f stop=%.2f "
@@ -1146,20 +1165,21 @@ def run(config: AppConfig) -> int:
                     monitor.refresh()
                 else:
                     final = {
-                        vx_reporting.SKIPPED_ACTIVE: "SKIPPED_ACTIVE",
-                        vx_reporting.DUPLICATE: "RISK_BLOCKED",
-                        vx_reporting.LIMIT_REACHED: "RISK_BLOCKED",
-                        vx_reporting.ALERT_BLOCKED: "VALIDATION_REJECTED",
+                        m1_reporting.SKIPPED_ACTIVE: "SKIPPED_ACTIVE",
+                        m1_reporting.DUPLICATE: "RISK_BLOCKED",
+                        m1_reporting.LIMIT_REACHED: "RISK_BLOCKED",
+                        m1_reporting.ALERT_BLOCKED: "VALIDATION_REJECTED",
                     }.get(result.status, "RISK_BLOCKED")
-                    store.finalize_vx_signal(vx_id, final, result.detail, exchange_now)
-                    logger.warning("VX_SIGNAL_%s %s: %s", final, vx_id, result.detail)
-                pending_vx.pop(vx_id, None)
-                vx_last.pop(vx_id, None)
-                last_vx_summary.pop(vx_id, None)
+                    store.finalize_m1_signal(m1_id, final, result.detail, exchange_now)
+                    logger.warning("M1_SIGNAL_%s %s: %s", final, m1_id, result.detail)
+                pending_m1.pop(m1_id, None)
+                m1_last.pop(m1_id, None)
+                last_m1_summary.pop(m1_id, None)
             logger.info(
                 "Pipeline health: gate=%s index_state=%s candles_1m=%d forming=%s gaps=%d "
-                "blocked_instruments=%d frames=%s regime=%s vx_candles_evaluated=%d "
-                "vx_signals=%d (continue=%d reject=%d) vx_pending=%d chain_premium_coverage=%s",
+                "blocked_instruments=%d frames=%s regime=%s m1_status=%s m1_candles_evaluated=%d "
+                "m1_armed=%d m1_confirmed=%d m1_cancelled=%d m1_expired=%d m1_pending=%d "
+                "chain_premium_coverage=%s",
                 allowed,
                 results[index_key].state.value,
                 index_summary["completed_1m"],
@@ -1168,11 +1188,13 @@ def run(config: AppConfig) -> int:
                 len(blocking),
                 collector.health_snapshot()["stats"]["frames"],
                 regime.regime,
-                vx_engine.counters.evaluated,
-                vx_engine.counters.signals,
-                vx_engine.counters.continue_signals,
-                vx_engine.counters.reject_signals,
-                len(pending_vx),
+                m1_runner.status,
+                m1_runner.counters.evaluated_candles,
+                m1_runner.counters.armed,
+                m1_runner.counters.confirmed,
+                m1_runner.counters.cancelled,
+                m1_runner.counters.expired,
+                len(pending_m1),
                 snapshot.chain.coverage["with_premium"],
             )
             if (

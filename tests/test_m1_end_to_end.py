@@ -1,6 +1,7 @@
-"""End to end through the REAL run() loop (offline): VX signal -> contract -> premium plan -> stored
-opportunity -> Telegram alert -> monitoring -> outcome message. Only the network edges are faked, and the
-VX signal itself is injected because the loop's candle builder cannot be fed historical minutes."""
+"""End to end through the REAL run() loop (offline): M1-CONF signal -> contract -> premium plan ->
+stored opportunity -> Telegram alert (setup ALERTED + cooldown started in the same transaction) ->
+monitoring -> outcome message. Only the network edges are faked, and the confirmed signal is injected
+at the M1Runner boundary because the loop's candle builder cannot be fed historical minutes."""
 from __future__ import annotations
 
 import datetime as dt
@@ -11,7 +12,7 @@ from zoneinfo import ZoneInfo
 import main as app_main
 from data.operational_store import OperationalStore
 from test_lifecycle import FakeUniverse, engine, run_until_sigterm  # noqa: F401  (fixtures)
-from vx_fixtures import fake_signal
+from m1_fixtures import fake_m1_signal, inject
 
 ZONE = ZoneInfo("Asia/Kolkata")
 INDEX = "NSE_INDEX|Nifty 50"
@@ -43,8 +44,7 @@ def wire(engine, monkeypatch, signals):
     engine.market["status"] = "NORMAL_OPEN"
     monkeypatch.setattr(app_main.instruments, "discover_universe", lambda **kw: Universe())
     monkeypatch.setattr(app_main, "data_gate", lambda results: (True, {}))
-    queue = list(signals)
-    monkeypatch.setattr(app_main.VXEngine, "update", lambda self, candles: [queue.pop(0)] if queue else [])
+    inject(monkeypatch, app_main, signals)
     return quotes, observers
 
 
@@ -54,37 +54,28 @@ def option_tick(observers, ltp, bid):
         callback(OPTION, {"ltp": ltp, "bid_price": bid, "exchange_ts_ms": ts})
 
 
-def test_a_vx_signal_becomes_one_alert_then_the_lock_blocks_the_next_and_a_target_ends_it(
+def test_an_m1_signal_becomes_one_alert_then_the_lock_blocks_the_next_and_a_target_ends_it(
     engine, telegram_outbox, monkeypatch, caplog
 ):
     now = dt.datetime.now(ZONE)
-    first = fake_signal(now - dt.timedelta(seconds=5), module="REJECT", direction="BULLISH",
-                        stop_level=SPOT - 25.0, close=SPOT, signal_id="VX-E2E-1")
-    second = fake_signal(now - dt.timedelta(seconds=4), module="CONTINUE", direction="BULLISH",
-                         stop_level=SPOT - 30.0, close=SPOT, signal_id="VX-E2E-2")
-    quotes, observers = wire(engine, monkeypatch, [first, second])
-    # the second signal arrives a moment after the first, while the first opportunity is ACTIVE
-    delayed = {"n": 0}
-    def update(self, candles):
-        delayed["n"] += 1
-        if delayed["n"] == 1:
-            return [first]
-        if delayed["n"] == 8:
-            return [second]
-        return []
-    monkeypatch.setattr(app_main.VXEngine, "update", update)
+    first = fake_m1_signal(now - dt.timedelta(seconds=5), direction="BULLISH",
+                           stop_level=SPOT - 25.0, close=SPOT, signal_id="M1-E2E-1")
+    # a bearish signal arrives a moment later, while the first opportunity is ACTIVE
+    second = fake_m1_signal(now - dt.timedelta(seconds=4), direction="BEARISH",
+                            stop_level=SPOT + 30.0, close=SPOT, signal_id="M1-E2E-2")
+    quotes, observers = wire(engine, monkeypatch, {1: [first], 8: [second]})
     config = engine.make_config(**ALL_DAY)
     script = [(2.5, lambda: option_tick(observers, ltp=135.0, bid=130.0))]
     with caplog.at_level(logging.INFO, logger="nifty-signal-engine"):
         run_until_sigterm(config, after_seconds=5.0, script=script)
 
     text = "\n".join(r.getMessage() for r in caplog.records)
-    assert "VX_SIGNAL_DETECTED VX-E2E-1 REJECT BULLISH" in text
+    assert "M1_SIGNAL_CONFIRMED M1-E2E-1 BULLISH" in text
     assert "recorded ACTIVE" in text and "manual execution only" in text
-    alerts = [m for m in telegram_outbox if m.startswith("NIFTY SIGNAL ENGINE - VX")]
+    alerts = [m for m in telegram_outbox if m.startswith("NIFTY SIGNAL ENGINE - M1-CONF")]
     assert len(alerts) == 1, "exactly one alert; the second signal was blocked by the one-active-opportunity lock"
     alert = alerts[0]
-    for expected in ("BUY NIFTY CE", "REJECT", "NIFTY 26000 CE", "Entry premium (ask): 100.50", "Target (premium):",
+    for expected in ("BUY NIFTY CE", "M1-CONF stretch reversal", "Signal ID: ", "NIFTY 26000 CE", "Entry premium (ask): 100.50", "Target (premium):",
                      "Stop-Loss (premium):", "Underlying invalidation (NIFTY): 25,975.00", "Alert valid until:", "Manual execution only."):
         assert expected in alert, expected
     store = OperationalStore(config.database_path)
@@ -93,37 +84,40 @@ def test_a_vx_signal_becomes_one_alert_then_the_lock_blocks_the_next_and_a_targe
                                    "entry_reference, target_price, stop_loss_price FROM opportunities").fetchall()
         assert len(rows) == 1
         row = dict(rows[0])
-        assert row["strategy"] == "VX" and row["setup_type"] == "VX_REJECT"
+        assert row["strategy"] == "M1-CONF" and row["setup_type"] == "M1_CONF"
         assert row["entry_reference"] == 100.5
         assert row["stop_loss_price"] == 100.5 - 12.5 and row["target_price"] == 100.5 + 25.0     # premium 2R from delta x 25 points
         assert row["status"] == "TARGET_HIT" and row["exit_reason"] == "TARGET_PREMIUM" and row["observed_premium"] == 130.0
         outcome = [m for m in telegram_outbox if m.startswith("NIFTY OPPORTUNITY UPDATE")]
         assert len(outcome) == 1 and "TARGET HIT" in outcome[0] and "Manual execution only" in outcome[0]
-        first_row, second_row = store.get_vx_signal("VX-E2E-1"), store.get_vx_signal("VX-E2E-2")
-        assert first_row["disposition"] == "ALERTED" and first_row["opportunity_id"] == row["opportunity_id"]
-        assert second_row["disposition"] == "SKIPPED_ACTIVE" and "ACTIVE" in second_row["disposition_reason"]
-        funnel = store.vx_funnel()
-        assert funnel["detected"] == 2 and funnel["alerted"] == 1 and funnel["skipped_active"] == 1
-        assert funnel["opportunity_outcomes"] == {"TARGET_HIT": 1} and funnel["alerts_sent"] == 1
+        first_row, second_row = store.get_m1_setup("M1-E2E-1"), store.get_m1_setup("M1-E2E-2")
+        assert first_row["status"] == "ALERTED" and first_row["opportunity_id"] == row["opportunity_id"]
+        assert second_row["status"] == "SKIPPED_ACTIVE" and "ACTIVE" in second_row["status_reason"]
+        # P3: only the alerted signal started a cooldown, in its own direction.
+        assert store.m1_restart_state()["cooldowns"] == {"BULLISH": first.confirmation.start.isoformat()}
+        funnel = store.m1_funnel()
+        assert funnel["confirmed"] == 2 and funnel["alerted"] == 1 and funnel["skipped_active"] == 1
+        assert funnel["opportunity_outcomes"] == {"TARGET_HIT": 1}
     finally:
         store.close()
 
 
 def test_no_alert_when_the_premium_plan_cannot_be_built(engine, telegram_outbox, monkeypatch, caplog):
     now = dt.datetime.now(ZONE)
-    signal = fake_signal(now - dt.timedelta(seconds=5), stop_level=SPOT - 25.0, close=SPOT, signal_id="VX-NODELTA")
+    signal = fake_m1_signal(now - dt.timedelta(seconds=5), stop_level=SPOT - 25.0, close=SPOT, signal_id="M1-NODELTA")
     quotes, observers = wire(engine, monkeypatch, [signal])
     quotes[OPTION].greeks = None                                   # the feed supplies no Greeks at all
     config = engine.make_config(**ALL_DAY)
     with caplog.at_level(logging.INFO, logger="nifty-signal-engine"):
         run_until_sigterm(config, after_seconds=1.5)
-    assert not any(m.startswith("NIFTY SIGNAL ENGINE - VX") for m in telegram_outbox)
+    assert not any(m.startswith("NIFTY SIGNAL ENGINE - M1-CONF") for m in telegram_outbox)
     store = OperationalStore(config.database_path)
     try:
         assert store.active_opportunity_id() is None
-        assert store.get_vx_signal("VX-NODELTA")["disposition"] == "DETECTED"      # still inside its validity window
-        assert store.vx_funnel()["alerted"] == 0
+        row = store.get_m1_setup("M1-NODELTA")
+        assert row["status"] == "ARMED" and row["confirmation_start"]   # undecided: still inside its validity
+        assert store.m1_funnel()["alerted"] == 0 and store.m1_restart_state()["cooldowns"] == {}
     finally:
         store.close()
-    reasons = "\n".join(r.getMessage() for r in caplog.records if r.getMessage().startswith("VX decision"))
+    reasons = "\n".join(r.getMessage() for r in caplog.records if r.getMessage().startswith("M1 decision"))
     assert "NO_TRADE" in reasons and ("no reliable delta" in reasons or "no option contract passed evaluation" in reasons)

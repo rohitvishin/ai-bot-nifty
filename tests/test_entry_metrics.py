@@ -328,12 +328,14 @@ def test_v3_database_migrates_with_backup_and_old_rows_stay_null(bundle, tmp_pat
     raw.execute("DROP TABLE vx_signals")                 # v6 artifacts
     raw.execute("DROP TABLE manual_executions")
     raw.execute("ALTER TABLE opportunities DROP COLUMN strategy")
+    for table in ("m1_engine_state", "m1_cooldowns", "m1_setups"):   # v7 artifacts
+        raw.execute(f"DROP TABLE {table}")
     raw.execute("PRAGMA user_version = 3")
     raw.commit()
     raw.close()
     migrated = OperationalStore(path)
     try:
-        assert migrated.schema_version() == 6
+        assert migrated.schema_version() == 7
         assert (tmp_path / "ops.sqlite3.bak-v3").exists()
         assert migrated.get_opportunity_metrics(sid) is None  # historical: NULL
         migrated.finalize_opportunity(

@@ -1,67 +1,91 @@
-# NIFTY Options Signal Engine - VX strategy
+# NIFTY Options Signal Engine - M1-CONF strategy
 Python NIFTY 50 intraday CE/PE opportunity detector with Telegram alerts. Upstox
 market data. **Alert-only: the engine never places, modifies or closes a broker
 order; every trade is executed manually by you.**
 
-**Active strategy: VX (volatility-expansion state machine).** It is the only strategy
-that generates signals. The previous breakout/retest, scoring-v2 and multi-timeframe
-paths are no longer wired into the live loop (their modules remain in the repository
-as unused legacy code, together with their unit tests, so historical records stay
-interpretable; `opportunities.strategy` is NULL for those rows and `VX` for new ones).
+**Active strategy on this branch (`M1-CONF`): M1-CONF** (one-minute stretch reversal
+with two-close confirmation, `strategy/m1_conf.py`). It is the only strategy that
+generates signals. There is no strategy switch. VX and the earlier breakout/retest,
+scoring and multi-timeframe modules remain in the repository as unused history, but the
+live loop does not import or execute them (a test checks this in a clean interpreter).
+`opportunities.strategy` is `M1-CONF` for new rows.
 
-## VX rules (frozen research parameters, `strategy/vx.py`)
-On each completed 1-minute NIFTY candle `X` (never an incomplete one):
-1. **Expansion**: range(X) >= 2.0 x the mean range of the 10 candles before X; X's high
-   (low) breaks the highest high (lowest low) of those 10; X closes in its outer third
-   (close location >= 2/3 up, <= 1/3 down). X must start at 09:30 or later and the
-   confirmation candle must start no later than 14:45.
-2. **Next completed candle R decides** (CONTINUE is tested first, so one expansion can
-   never signal both ways):
-   - **CONTINUE** - R closes beyond X's close in the expansion direction and never
-     retraces past X's midpoint: signal in the expansion direction.
-   - **REJECT / fade** - R closes back through X's midpoint, or sweeps X's extreme and
-     closes in the opposite half of its own range: signal in the opposite direction.
-   - **NO SIGNAL** - anything else; the setup is discarded.
-3. **Underlying invalidation (stop)**: CONTINUE = X midpoint -/+ 0.25 ATR; REJECT = the
-   extreme of X and R +/- 0.25 ATR. ATR is Wilder(14). The stop distance is clamped to
-   1-4 ATR (widened to 1 ATR when tighter; the signal is skipped when farther than 4 ATR).
-4. Bullish -> BUY CE, bearish -> BUY PE, same active expiry. The parameters are constants in
-   `VXSettings` and deliberately not configurable.
+### Source and known limitations
+- The frozen research implementation (`/tmp/research/early/models.py`) was **not
+  available**, so its checksum could not be verified. The rules below implement the
+  written M1-CONF specification plus owner-approved decisions (D1-D12, P1-P6 in
+  `docs/M1_CONF_IMPLEMENTATION_PLAN.md`). **Exact reproduction of the historical research
+  results is not claimed.**
+- **Docstring discrepancy:** the research docstring says "no setup bar in the prior 5
+  bars", but the research code checked only the previous bar, and the historical results
+  came from the code. This implementation follows the code: previous bar only.
+
+## M1-CONF rules (`strategy/m1_conf.py`, constants in `M1Settings`, not configurable)
+Completed 1-minute NIFTY candles only. Bearish is the exact mirror of bullish.
+1. **Indicators**: EMA20 of closes (seeded with the first close, carried across sessions,
+   never reset) and Wilder ATR14 (first candle seeds with its range; true range uses the
+   previous close, also across days). **Warm-up (D9):** no setup is armed until the
+   series contains at least 5 earlier sessions; the engine loads 14 calendar days of
+   1-minute history at startup and replay applies the same rule.
+2. **Bullish setup candle** (all inclusive `>=`, EMA20 and ATR at the setup candle):
+   `(EMA20 - close) / ATR >= 2.0`; lower wick `>= 50%` of the range; close in the top 40%
+   of the range; range `>= 0.8 ATR`; at least 25 completed regular-session candles
+   before it; the previous candle is not itself a bullish setup candle.
+3. **One armed setup per direction**; later same-direction setups are ignored until it
+   resolves. Directions are independent.
+4. **On each later candle**, in this order: **cancel** if it closes below the setup low;
+   **confirm** on setup+2..setup+5 (inclusive) if it and the previous candle both close
+   above the setup high (never on setup+1; the first qualifying candle wins; a valid
+   confirmation on setup+5 is accepted, not expired); **expire** at setup+5 otherwise.
+   An armed setup also expires when the session ends.
+5. **Stop**: `min(low[setup..confirmation]) - 0.25 x ATR(confirmation)`, with its distance
+   from the confirmation close clamped to 1-4 ATR (widened below 1 ATR, pulled in above
+   4 ATR; never skipped).
+6. **Cooldown**: after an **alerted** signal (passed contract validation and risk checks,
+   alert recorded), the next 10 completed candles cannot produce a same-direction signal
+   (the signal candle is not counted). Rejected or blocked signals do not consume it. A
+   confirmation inside the cooldown ends the setup as `CANCELLED` with reason
+   `COOLDOWN_BLOCKED`. The cooldown is stored in SQLite and survives restarts.
+7. Signal time is the close of the confirmation candle. Bullish -> BUY CE, bearish -> BUY PE.
 
 ### Option premium plan (never index points translated into premium)
-`stop premium = ask - |delta| x (spot - VX stop)`, `target premium = ask + 2 x (ask - stop premium)`:
+`stop premium = ask - |delta| x (spot - M1-CONF stop)`, `target premium = ask + 2 x (ask - stop premium)`:
 a 2R target on the PREMIUM risk, from the contract's feed delta. If the ask, a reliable delta or a
-positive stop premium is unavailable the alert is **blocked** and the reason is stored. Contract
-validation (spread, depth, volume/OI, quote freshness, expiry) is the existing infrastructure; the old
-"falling premium contradicts the setup" rule is switched off for VX.
+positive stop premium is unavailable, or the spot has already reached the stop, the alert is
+**blocked** and the reason is stored. Contract validation (spread, depth, volume/OI, quote freshness,
+expiry) is the existing infrastructure; the old "falling premium contradicts the setup" filter stays off
+(it is not an M1-CONF rule).
 
-### Risk controls kept from the existing engine
+### Risk controls kept from the existing engine (unchanged thresholds)
 Data-quality gate, segment open, trading hours and `RISK_LAST_ENTRY_TIME`, `MAX_DAILY_TRADES`
-(default 2 - VX can produce more setups than that per day), expiry tradable, spot-drift "do not chase",
-cost-adjusted `RISK_MIN_REWARD_RISK` (default 1.3: roughly an underlying stop of >= 12 points at delta 0.5
-with the default cost model - tighter VX stops are blocked), `RISK_MAX_LOSS_PER_TRADE`, duplicate and
-averaging-down protection, and the **one-active-opportunity lock** (checked inside the recording
-transaction). A VX signal is valid for `VX_SIGNAL_VALIDITY_SECONDS` (default 120) after its confirmation candle.
+(default 2), expiry tradable, spot-drift "do not chase", cost-adjusted `RISK_MIN_REWARD_RISK`,
+`RISK_MAX_LOSS_PER_TRADE`, duplicate and averaging-down protection, and the **one-active-opportunity
+lock** (checked inside the recording transaction). A signal is valid for `M1_SIGNAL_VALIDITY_SECONDS`
+(default 120) after its confirmation candle.
 
-### Lifecycle and tracking
-Every detected setup is stored in `vx_signals` with its expansion and confirmation candle OHLC and a
-final disposition: `ALERTED`, `VALIDATION_REJECTED` (no valid contract/quote/premium plan, stop outside
-the clamp, expired signal), `RISK_BLOCKED`, `SKIPPED_ACTIVE` (lock) or `EXPIRED`. Alerts, outcomes and
-optional manual trades are tracked separately:
+### Lifecycle, persistence and restart
+Every setup is a row in `m1_setups` (schema v7) with its setup and confirmation OHLC, EMA20, ATR,
+raw and clamped stop and signal time. Status: `ARMED` (waiting; a confirmed signal stays `ARMED`
+with its confirmation columns filled until the alert decision), `CANCELLED`, `EXPIRED`, `ALERTED`,
+`VALIDATION_REJECTED`, `RISK_BLOCKED` or `SKIPPED_ACTIVE`. `ALERTED`, the opportunity, the Telegram
+alert and the direction's cooldown (`m1_cooldowns`) are written in one transaction. `m1_engine_state`
+holds the last evaluated candle. On restart the armed setups, cooldowns and undecided signals are
+restored and missed candles are evaluated in order, so no setup is lost, no window is reset or
+extended and no alert is repeated. Today's candles must be gap-free from the open and the startup
+minute must come from the exchange (the first feed-built candle is partial) before anything is
+evaluated; until then the engine re-fetches the intraday candles and waits.
 ```
-docker compose exec engine python scripts/vx_funnel.py --date 2026-12-28
-docker compose exec engine python scripts/record_manual_trade.py --opportunity <Signal ID> --action ENTRY --price 101.5 --quantity 65
+python main.py --store-status          # includes m1_funnel_today / m1_funnel_all
 ```
-Exits are tracked by the existing monitor: first of premium target (bid), premium stop (bid) or the
-NIFTY trading through the stored underlying invalidation level; the rest of the day closes `CLOSED_BY_TIME`.
-MAE/MFE are stored in `opportunity_excursions`.
 
 ### Historical replay (underlying points only, never option P&L)
 ```
-python scripts/vx_replay.py --fixture tests/fixtures/nifty_2026-12-28_1m.json --date 2026-12-28
+python scripts/m1_replay.py --input tests/fixtures/nifty_1m_2026-12-18_2026-12-29.json --check-live
 ```
-reproduces the frozen research result for 2026-12-28: 8 signals, 2 blocked by the position lock, 6 executed
-(3 targets, 3 stops), +98.2 underlying points. See `docs/VX_CONVERSION_PLAN.md` for the architecture review.
+Runs the production engine candle by candle (`--check-live` also verifies one-candle-at-a-time and
+batch evaluation agree). Execution assumptions are inherited from the VX replay tool because the
+M1-CONF research simulator was not available. The results pin this implementation; they are not
+the research results. See `docs/M1_CONF_IMPLEMENTATION_PLAN.md`.
 
 ## Option expiry and universe refresh
 
@@ -292,7 +316,7 @@ scoring -> contract selection -> risk gates -> signal -> Telegram.
 | MARKET_OPEN | no | 09:15 | Exchange open (HH:MM) |
 | MARKET_CLOSE | no | 15:30 | Exchange close (HH:MM) |
 | MAX_DAILY_TRADES | no | 2 | Max actionable signals per day |
-| VX_SIGNAL_VALIDITY_SECONDS | no | 120 | How long after its confirmation candle a VX signal may still raise an alert (30-600) |
+| M1_SIGNAL_VALIDITY_SECONDS | no | 120 | How long after its confirmation candle an M1-CONF signal may still raise an alert (30-600). A leftover `VX_SIGNAL_VALIDITY_SECONDS` is ignored |
 | ALERT_SCORE_THRESHOLD | no | 75 | UNUSED since the VX conversion (VX has no score); safe to leave in `.env` |
 | OPERATIONAL_DB_PATH | no | operational.sqlite3 | SQLite operational store path |
 | LOG_LEVEL | no | INFO | Application log level |
@@ -374,7 +398,7 @@ scoring -> contract selection -> risk gates -> signal -> Telegram.
 `SETUP_*`, `STRUCT_*`, `ROOM_*`, `LEG_*`, `MTF_*`, `BREAKOUT_*`, `HISTORY_SEED_*`, `REGIME_*` setting and
 `ALERT_SCORE_THRESHOLD` configured the old strategy. They are validated but ignored. Still active: Upstox/Telegram,
 trading hours, `MAX_DAILY_TRADES`, feed and data-quality settings, `OPTION_*` contract rules, `RISK_*` limits,
-`OPPORTUNITY_*` monitoring and `VX_SIGNAL_VALIDITY_SECONDS`.
+`OPPORTUNITY_*` monitoring and `M1_SIGNAL_VALIDITY_SECONDS`.
 
 ## Telegram lifecycle notices
 

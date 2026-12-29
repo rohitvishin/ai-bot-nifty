@@ -10,7 +10,7 @@ from broker.instruments import IndexInstrument, InstrumentDataError, build_optio
 from test_instruments import FakeApi
 from test_lifecycle import engine, run_until_sigterm  # noqa: F401  (fixtures)
 from test_expiry_rollover import rows_for
-from vx_fixtures import fake_signal
+from m1_fixtures import fake_m1_signal, inject
 
 ZONE = ZoneInfo("Asia/Kolkata")
 INDEX = IndexInstrument("NSE_INDEX|Nifty 50", "NIFTY 50", "Nifty 50", "NSE_INDEX")
@@ -31,10 +31,10 @@ def stale_and_fresh():
     return stale, fresh
 
 
-def vx_signal_now():
-    """A fresh VX signal injected into the live loop in place of the old setup candidate."""
-    return fake_signal(dt.datetime.now(ZONE) - dt.timedelta(seconds=5), direction="BEARISH",
-                       module="REJECT", stop_level=25460.0, close=25440.0)
+def m1_signal_now():
+    """A fresh M1-CONF signal injected into the live loop."""
+    return fake_m1_signal(dt.datetime.now(ZONE) - dt.timedelta(seconds=5), direction="BEARISH",
+                          stop_level=25460.0, close=25440.0)
 
 def patch_engine(monkeypatch, engine, discoveries, with_candidate=False):
     calls = []
@@ -48,8 +48,7 @@ def patch_engine(monkeypatch, engine, discoveries, with_candidate=False):
 
     monkeypatch.setattr(app_main.instruments, "discover_universe", discover)
     if with_candidate:
-        signal = vx_signal_now()
-        monkeypatch.setattr(app_main.VXEngine, "update", lambda self, candles: [signal])
+        inject(monkeypatch, app_main, [m1_signal_now()])
     return calls
 
 
@@ -88,7 +87,7 @@ def test_selection_stays_suspended_while_the_rebuild_keeps_failing(
     assert "Universe rebuild FAILED" in text and "master unavailable" in text
     assert "Option selection SUSPENDED" in text
     assert engine.feed.updates == []                                   # nothing resubscribed
-    decisions = [r.getMessage() for r in caplog.records if r.getMessage().startswith("VX decision")]
+    decisions = [r.getMessage() for r in caplog.records if r.getMessage().startswith("M1 decision")]
     assert decisions and all("NO_TRADE" in line for line in decisions)   # no contract is ever chosen
     assert not any(m.startswith("NIFTY SIGNAL ENGINE\n\nBUY") for m in telegram_outbox)
 

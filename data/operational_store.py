@@ -39,7 +39,7 @@ import sqlite3
 import threading
 import typing
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 ALLOWED_TABLES = frozenset(
     {
@@ -54,6 +54,9 @@ ALLOWED_TABLES = frozenset(
         "opportunity_excursions",  # MAE/MFE of underlying and premium
         "vx_signals",  # every detected VX setup and what became of it (schema v6)
         "manual_executions",  # optional log of trades the user executed by hand (schema v6)
+        "m1_setups",  # every M1-CONF setup and its lifecycle status (schema v7)
+        "m1_cooldowns",  # per-direction M1-CONF cooldown, started by ALERTED signals (schema v7)
+        "m1_engine_state",  # last candle the M1-CONF engine evaluated (schema v7)
         "sqlite_sequence",  # SQLite's own AUTOINCREMENT bookkeeping
     }
 )
@@ -437,9 +440,74 @@ _SCHEMA_V6 = (
     """,
     "CREATE INDEX idx_manual_exec_opportunity ON manual_executions (opportunity_id)",
 )
+M1_STATUSES = (
+    "ARMED", "CANCELLED", "EXPIRED", "ALERTED", "VALIDATION_REJECTED", "RISK_BLOCKED",
+    "SKIPPED_ACTIVE",
+)
+# Statuses a CONFIRMED setup can end in after its alert decision.
+M1_DECISION_STATUSES = frozenset({"VALIDATION_REJECTED", "RISK_BLOCKED", "SKIPPED_ACTIVE"})
+_SCHEMA_V7 = (
+    # Additive migration for M1-CONF: no existing table, row, constraint or trigger is
+    # touched. A confirmed setup keeps status ARMED (with its confirmation columns set)
+    # until the alert decision moves it to ALERTED, VALIDATION_REJECTED, RISK_BLOCKED or
+    # SKIPPED_ACTIVE; a decision status is impossible without a confirmation.
+    """
+    CREATE TABLE m1_setups (
+        setup_id TEXT PRIMARY KEY,
+        strategy TEXT NOT NULL DEFAULT 'M1-CONF',
+        trading_date TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('BULLISH','BEARISH')),
+        setup_start TEXT NOT NULL,
+        setup_open REAL NOT NULL,
+        setup_high REAL NOT NULL,
+        setup_low REAL NOT NULL,
+        setup_close REAL NOT NULL,
+        ema20 REAL NOT NULL,
+        setup_atr REAL NOT NULL CHECK (setup_atr > 0),
+        session_bar INTEGER NOT NULL,
+        armed_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ARMED' CHECK (status IN
+            ('ARMED','CANCELLED','EXPIRED','ALERTED','VALIDATION_REJECTED',
+             'RISK_BLOCKED','SKIPPED_ACTIVE')),
+        status_at TEXT NOT NULL,
+        status_reason TEXT,
+        resolved_bar_start TEXT,
+        confirmation_start TEXT,
+        confirmation_open REAL,
+        confirmation_high REAL,
+        confirmation_low REAL,
+        confirmation_close REAL,
+        confirmation_atr REAL,
+        entry_reference REAL,
+        raw_stop REAL,
+        stop_level REAL,
+        signal_time TEXT,
+        confirmed_at TEXT,
+        opportunity_id TEXT REFERENCES opportunities (opportunity_id),
+        CHECK (status IN ('ARMED','CANCELLED','EXPIRED') OR confirmation_start IS NOT NULL),
+        CHECK (status <> 'ALERTED' OR opportunity_id IS NOT NULL)
+    )
+    """,
+    "CREATE INDEX idx_m1_setups_status ON m1_setups (status, trading_date)",
+    """
+    CREATE TABLE m1_cooldowns (
+        direction TEXT PRIMARY KEY CHECK (direction IN ('BULLISH','BEARISH')),
+        last_signal_start TEXT NOT NULL,
+        setup_id TEXT NOT NULL REFERENCES m1_setups (setup_id),
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE m1_engine_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_evaluated TEXT,
+        updated_at TEXT NOT NULL
+    )
+    """,
+)
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4, 5: _SCHEMA_V5,
-    6: _SCHEMA_V6,
+    6: _SCHEMA_V6, 7: _SCHEMA_V7,
 }
 # Columns callers may supply. Re-entry context and bookkeeping columns are
 # computed by the store itself and cannot be passed in.
@@ -585,6 +653,9 @@ class OpportunityDraft:
     # in the same transaction).
     strategy: str | None = None
     vx_signal_id: str | None = None
+    # M1-CONF: the confirmed setup this alert resolves. In the same transaction it is
+    # marked ALERTED and its direction's cooldown starts (owner decision P3).
+    m1_setup_id: str | None = None
 
 
 def _validate_details(details: typing.Mapping[str, typing.Any] | None) -> str:
@@ -882,6 +953,8 @@ class OperationalStore:
                             (created_at, "alert recorded and queued for Telegram",
                              signal_id, opportunity.vx_signal_id),
                         )
+                    if opportunity.m1_setup_id:
+                        self._alert_m1_setup(conn, opportunity.m1_setup_id, signal_id, created_at)
                     conn.execute(
                         "INSERT INTO notification_events (signal_id, channel, "
                         "idempotency_key, status, attempt_count, message_text, "
@@ -1556,6 +1629,186 @@ class OperationalStore:
         return [dict(row) for row in rows]
 
     # ------------------------------------------------------------ retention
+    # ------------------------------------------------------------ M1-CONF
+    @staticmethod
+    def _alert_m1_setup(
+        conn: sqlite3.Connection, setup_id: str, opportunity_id: str, at: str,
+    ) -> None:
+        """Inside record_signal_outcome's transaction: ALERTED + start the cooldown."""
+        row = conn.execute(
+            "SELECT direction, confirmation_start FROM m1_setups WHERE setup_id = ? "
+            "AND status = 'ARMED' AND confirmation_start IS NOT NULL",
+            (setup_id,),
+        ).fetchone()
+        if row is None:
+            # Raising rolls back the whole alert: an alert can never exist for a setup
+            # that is not a confirmed, undecided M1-CONF signal.
+            raise StoreError(f"M1 setup {setup_id!r} is not a confirmed signal awaiting a decision")
+        conn.execute(
+            "UPDATE m1_setups SET status = 'ALERTED', status_at = ?, status_reason = ?, "
+            "opportunity_id = ? WHERE setup_id = ?",
+            (at, "alert recorded and queued for Telegram", opportunity_id, setup_id),
+        )
+        conn.execute(
+            "INSERT INTO m1_cooldowns (direction, last_signal_start, setup_id, updated_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(direction) DO UPDATE SET "
+            "last_signal_start = excluded.last_signal_start, setup_id = excluded.setup_id, "
+            "updated_at = excluded.updated_at "
+            "WHERE excluded.last_signal_start > m1_cooldowns.last_signal_start",
+            (row["direction"], row["confirmation_start"], setup_id, at),
+        )
+
+    def apply_m1_events(
+        self, events: typing.Sequence[typing.Any], last_evaluated: dt.datetime | None,
+        at: dt.datetime,
+    ) -> dict[str, int]:
+        """Persist one engine step atomically: lifecycle events plus the evaluated mark.
+
+        Guards make every write idempotent: a setup is inserted once, only an ARMED,
+        unconfirmed setup can be cancelled, expired or confirmed, and the evaluated
+        mark never moves backwards. Returns how many rows each event kind changed.
+        """
+        stamp = at.isoformat()
+        changed = {"ARMED": 0, "CANCELLED": 0, "EXPIRED": 0, "CONFIRMED": 0}
+        try:
+            with self._tx() as conn:
+                for event in events:
+                    setup = event.setup
+                    c = setup.candle
+                    if event.kind == "ARMED":
+                        cursor = conn.execute(
+                            "INSERT OR IGNORE INTO m1_setups (setup_id, trading_date, direction, "
+                            "setup_start, setup_open, setup_high, setup_low, setup_close, ema20, "
+                            "setup_atr, session_bar, armed_at, status, status_at, status_reason) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'ARMED',?,?)",
+                            (setup.setup_id, c.start.date().isoformat(), setup.direction,
+                             c.start.isoformat(), c.open, c.high, c.low, c.close,
+                             float(setup.ema20), float(setup.atr), int(setup.session_bar),
+                             stamp, stamp, clean_text(event.reason, 500)),
+                        )
+                    elif event.kind in ("CANCELLED", "EXPIRED"):
+                        cursor = conn.execute(
+                            "UPDATE m1_setups SET status = ?, status_at = ?, status_reason = ?, "
+                            "resolved_bar_start = ? WHERE setup_id = ? AND status = 'ARMED' "
+                            "AND confirmation_start IS NULL",
+                            (event.kind, stamp, clean_text(event.reason, 500),
+                             event.candle_start.isoformat(), setup.setup_id),
+                        )
+                    elif event.kind == "CONFIRMED":
+                        sig = event.signal
+                        r = sig.confirmation
+                        cursor = conn.execute(
+                            "UPDATE m1_setups SET confirmation_start = ?, confirmation_open = ?, "
+                            "confirmation_high = ?, confirmation_low = ?, confirmation_close = ?, "
+                            "confirmation_atr = ?, entry_reference = ?, raw_stop = ?, "
+                            "stop_level = ?, signal_time = ?, confirmed_at = ?, status_at = ?, "
+                            "status_reason = ?, resolved_bar_start = ? WHERE setup_id = ? "
+                            "AND status = 'ARMED' AND confirmation_start IS NULL",
+                            (r.start.isoformat(), r.open, r.high, r.low, r.close,
+                             float(sig.atr), float(sig.entry_reference), float(sig.raw_stop),
+                             float(sig.stop_level), sig.signal_time.isoformat(), stamp, stamp,
+                             clean_text(event.reason, 500), r.start.isoformat(), setup.setup_id),
+                        )
+                    else:
+                        raise StoreError(f"unknown M1 event kind {event.kind!r}")
+                    changed[event.kind] += cursor.rowcount
+                if last_evaluated is not None:
+                    conn.execute(
+                        "INSERT INTO m1_engine_state (id, last_evaluated, updated_at) "
+                        "VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                        "last_evaluated = excluded.last_evaluated, updated_at = excluded.updated_at "
+                        "WHERE m1_engine_state.last_evaluated IS NULL "
+                        "OR excluded.last_evaluated > m1_engine_state.last_evaluated",
+                        (last_evaluated.isoformat(), stamp),
+                    )
+        except sqlite3.Error as exc:
+            raise StoreError(f"could not persist M1 events: {exc}") from exc
+        return changed
+
+    def finalize_m1_signal(
+        self, setup_id: str, status: str, reason: str, at: dt.datetime,
+    ) -> bool:
+        """Close a confirmed, undecided signal that did not alert (once)."""
+        if status not in M1_DECISION_STATUSES:
+            raise StoreError(f"invalid M1 decision status {status!r}")
+        try:
+            with self._tx() as conn:
+                cursor = conn.execute(
+                    "UPDATE m1_setups SET status = ?, status_at = ?, status_reason = ? "
+                    "WHERE setup_id = ? AND status = 'ARMED' AND confirmation_start IS NOT NULL",
+                    (status, at.isoformat(), clean_text(reason, 500), setup_id),
+                )
+                return cursor.rowcount == 1
+        except sqlite3.Error as exc:
+            raise StoreError(f"could not finalize M1 signal: {exc}") from exc
+
+    def m1_restart_state(self) -> dict[str, typing.Any]:
+        """Everything needed to rebuild the M1 engine state after a restart."""
+        with self._lock:
+            armed = [dict(r) for r in self._conn.execute(
+                "SELECT * FROM m1_setups WHERE status = 'ARMED' AND confirmation_start IS NULL "
+                "ORDER BY setup_start"
+            ).fetchall()]
+            pending = [dict(r) for r in self._conn.execute(
+                "SELECT * FROM m1_setups WHERE status = 'ARMED' AND confirmation_start IS NOT NULL "
+                "ORDER BY confirmation_start"
+            ).fetchall()]
+            cooldowns = {r["direction"]: r["last_signal_start"] for r in self._conn.execute(
+                "SELECT direction, last_signal_start FROM m1_cooldowns"
+            ).fetchall()}
+            row = self._conn.execute(
+                "SELECT last_evaluated FROM m1_engine_state WHERE id = 1"
+            ).fetchone()
+        return {
+            "armed": armed, "pending": pending, "cooldowns": cooldowns,
+            "last_evaluated": row["last_evaluated"] if row else None,
+        }
+
+    def get_m1_setup(self, setup_id: str) -> dict[str, typing.Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM m1_setups WHERE setup_id = ?", (setup_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def m1_setups_for_date(self, trading_date: dt.date) -> list[dict[str, typing.Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM m1_setups WHERE trading_date = ? ORDER BY setup_start",
+                (trading_date.isoformat(),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def m1_funnel(self, trading_date: dt.date | None = None) -> dict[str, typing.Any]:
+        """M1-CONF lifecycle counters (optionally for one trading date)."""
+        where, args = ("", ())
+        if trading_date is not None:
+            where, args = (" WHERE trading_date = ?", (trading_date.isoformat(),))
+        with self._lock:
+            counts = {
+                (r[0], bool(r[1])): int(r[2]) for r in self._conn.execute(
+                    "SELECT status, confirmation_start IS NOT NULL, COUNT(*) FROM m1_setups"
+                    + where + " GROUP BY 1, 2", args,
+                ).fetchall()
+            }
+            cooldown_blocked = int(self._conn.execute(
+                "SELECT COUNT(*) FROM m1_setups" + (where or " WHERE 1=1")
+                + " AND status = 'CANCELLED' AND status_reason LIKE 'COOLDOWN_BLOCKED%'", args,
+            ).fetchone()[0])
+            opp_where = " WHERE strategy = 'M1-CONF'" + (" AND trading_date = ?" if trading_date else "")
+            outcomes = dict(self._conn.execute(
+                "SELECT status, COUNT(*) FROM opportunities" + opp_where + " GROUP BY status", args,
+            ).fetchall())
+        funnel: dict[str, typing.Any] = {"setups": sum(counts.values())}
+        funnel["armed"] = counts.get(("ARMED", False), 0)
+        funnel["confirmed_pending_decision"] = counts.get(("ARMED", True), 0)
+        funnel["confirmed"] = sum(v for (status, confirmed), v in counts.items() if confirmed)
+        for status in M1_STATUSES[1:]:
+            funnel[status.lower()] = sum(v for (st, _), v in counts.items() if st == status)
+        funnel["cancelled_cooldown_blocked"] = cooldown_blocked
+        funnel["opportunity_outcomes"] = {k: int(v) for k, v in outcomes.items()}
+        return funnel
+
     def cleanup(
         self,
         now: dt.datetime,

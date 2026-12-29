@@ -64,7 +64,7 @@ def db_path(tmp_path):
 
 # ------------------------------------------------------------------ schema
 def test_schema_contains_only_approved_tables_and_guide_columns(store):
-    assert store.schema_version() == SCHEMA_VERSION == 6
+    assert store.schema_version() == SCHEMA_VERSION == 7
     assert set(store.table_names()) <= ALLOWED_TABLES
     assert set(store.table_names()) >= {
         "signals", "signal_events", "notification_events", "daily_state",
@@ -467,6 +467,7 @@ def test_inspection_helpers_report_sizes(db_path):
     assert set(counts) == {"signals", "signal_events", "notification_events",
                            "opportunity_metrics", "opportunity_context",
                            "opportunity_excursions", "vx_signals", "manual_executions",
-                           "daily_state", "data_quality_events", "opportunities"}
+                           "daily_state", "data_quality_events", "opportunities",
+                           "m1_setups", "m1_cooldowns", "m1_engine_state"}
     on_disk.close()
     assert OperationalStore(":memory:").size_bytes() is None
