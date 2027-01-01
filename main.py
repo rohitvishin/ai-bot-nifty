@@ -81,7 +81,7 @@ from notifications.message_formatter import (
 from notifications.telegram_bot import TelegramClient
 from risk.risk_manager import risk_settings_from_config
 from risk.vx_decision import VXAssessment, VXRiskInputs, decide_vx
-from signals import vx_reporting
+from signals import vx_reporting, vx_shadow
 from strategy.vx import VXEngine, VXSignal, candidate_for
 from signals.opportunity_context import build_opportunity_context
 from signals.opportunity_monitor import OpportunityMonitor, monitor_settings_from_config
@@ -1050,6 +1050,22 @@ def run(config: AppConfig) -> int:
             # ----------------------------------------------------------- VX pipeline
             for vx_signal in vx_engine.update(completed_closes_series):
                 is_new = store.record_vx_signal(vx_signal, exchange_now)
+                if is_new:
+                    # Log-only research labels. Never affects a decision; failures are swallowed.
+                    try:
+                        shadow = vx_shadow.compute_shadow_labels(
+                            completed_closes_series, vx_signal, universe.expiry
+                        )
+                        if shadow is not None and store.record_vx_shadow_labels(shadow, exchange_now):
+                            logger.info(
+                                "VX_SHADOW %s A=%s E=%s G=%s gap=%s far=%s n=%s %s",
+                                vx_signal.signal_id, shadow["ema50_conflict"],
+                                shadow["farside_weak_bull"], shadow["expiry_day"],
+                                shadow["ema50_gap_atr"], shadow["farside_atr"],
+                                shadow["history_len"], shadow["note"] or "",
+                            )
+                    except Exception as exc:  # noqa: BLE001 - shadow labels must never break VX
+                        logger.warning("VX_SHADOW failed for %s: %s", vx_signal.signal_id, exc)
                 logger.warning(
                     "VX_SIGNAL_DETECTED %s %s %s: expansion %s range %.1f (%.2fx prior mean) "
                     "confirmation %s close %.1f stop_level %.1f atr %.2f recorded=%s",

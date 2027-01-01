@@ -127,3 +127,83 @@ def test_no_alert_when_the_premium_plan_cannot_be_built(engine, telegram_outbox,
         store.close()
     reasons = "\n".join(r.getMessage() for r in caplog.records if r.getMessage().startswith("VX decision"))
     assert "NO_TRADE" in reasons and ("no reliable delta" in reasons or "no option contract passed evaluation" in reasons)
+def _normalise(text):
+    """Strip clock times, dates and ids so two runs of the same scenario can be compared."""
+    import re
+    text = re.sub(r"\d{4}-\d{2}-\d{2}", "<date>", text)
+    text = re.sub(r"\d{1,2}:\d{2}(:\d{2})?( ?[AP]M)?", "<time>", text)
+    return re.sub(r"SIG-[0-9A-F]+", "SIG-<id>", text)
+def _run_continue_scenario(engine, monkeypatch, telegram_outbox, caplog, shadow_mode):
+    """One CONTINUE signal through the real run() loop to a premium target. Returns the observable state."""
+    import pathlib
+    shadow_patch = monkeypatch.context()
+    patcher = shadow_patch.__enter__()
+    if shadow_mode == "compute_raises":
+        def boom(*args, **kwargs):
+            raise RuntimeError("shadow compute exploded")
+        patcher.setattr(app_main.vx_shadow, "compute_shadow_labels", boom)
+    elif shadow_mode == "record_raises":
+        def boom(self, labels, computed_at):
+            from data.operational_store import StoreError
+            raise StoreError("shadow write exploded")
+        patcher.setattr(OperationalStore, "record_vx_shadow_labels", boom)
+    now = dt.datetime.now(ZONE)
+    signal = fake_signal(now - dt.timedelta(seconds=5), module="CONTINUE", direction="BULLISH",
+                         stop_level=SPOT - 30.0, close=SPOT, signal_id="VX-ISO-1")
+    quotes, observers = wire(engine, monkeypatch, [signal])
+    delivered = {"n": 0}
+    def update(self, candles):
+        delivered["n"] += 1
+        return [signal] if delivered["n"] == 1 else []
+    monkeypatch.setattr(app_main.VXEngine, "update", update)
+    config = engine.make_config(**ALL_DAY)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="nifty-signal-engine"):
+        try:
+            run_until_sigterm(config, after_seconds=5.0,
+                              script=[(2.5, lambda: option_tick(observers, ltp=142.0, bid=140.0))])
+        finally:
+            shadow_patch.__exit__(None, None, None)
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    store = OperationalStore(config.database_path)
+    try:
+        opp = dict(store._conn.execute(
+            "SELECT strategy, setup_type, direction, status, exit_reason, observed_premium, entry_reference, "
+            "target_price, stop_loss_price, trading_symbol, strike FROM opportunities").fetchone())
+        vx = store.get_vx_signal("VX-ISO-1")
+        state = {
+            "opportunity": opp,
+            "disposition": vx["disposition"],
+            "disposition_reason": vx["disposition_reason"],
+            "has_opportunity_link": vx["opportunity_id"] is not None,
+            "funnel": store.vx_funnel(),
+            "notifications": [tuple(r) for r in store._conn.execute(
+                "SELECT channel, status FROM notification_events ORDER BY id").fetchall()],
+            "alerts": [_normalise(m) for m in telegram_outbox if m.startswith("NIFTY SIGNAL ENGINE - VX")],
+            "outcome_msgs": [_normalise(m) for m in telegram_outbox if m.startswith("NIFTY OPPORTUNITY UPDATE")],
+            "shadow_rows": store._conn.execute("SELECT COUNT(*) FROM vx_shadow_labels").fetchone()[0],
+            "log": log_text,
+        }
+    finally:
+        store.close()
+    # leave the database files behind for the next run of this test
+    for path in pathlib.Path(engine.db_path).parent.glob("ops.sqlite3*"):
+        path.rename(path.with_name(f"{shadow_mode}-{path.name}"))
+    telegram_outbox.clear()
+    return state
+def test_shadow_label_failures_cannot_change_recording_disposition_opportunity_or_alert(
+    engine, telegram_outbox, monkeypatch, caplog
+):
+    baseline = _run_continue_scenario(engine, monkeypatch, telegram_outbox, caplog, "normal")
+    assert baseline["shadow_rows"] == 1 and "VX_SHADOW VX-ISO-1" in baseline["log"]
+    assert baseline["disposition"] == "ALERTED" and len(baseline["alerts"]) == 1
+    assert baseline["opportunity"]["status"] == "TARGET_HIT"
+    compared = ("opportunity", "disposition", "disposition_reason", "has_opportunity_link",
+                "funnel", "notifications", "alerts", "outcome_msgs")
+    for mode, expected_warning in (("compute_raises", "shadow compute exploded"),
+                                   ("record_raises", "shadow write exploded")):
+        failed = _run_continue_scenario(engine, monkeypatch, telegram_outbox, caplog, mode)
+        assert failed["shadow_rows"] == 0, mode
+        assert f"VX_SHADOW failed for VX-ISO-1" in failed["log"] and expected_warning in failed["log"], mode
+        for key in compared:
+            assert failed[key] == baseline[key], (mode, key)

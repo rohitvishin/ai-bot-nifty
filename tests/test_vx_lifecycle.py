@@ -93,7 +93,7 @@ def test_v5_database_migrates_to_v6_with_a_backup_and_every_old_row_intact(tmp_p
     build_v5_database(path)
     migrated = OperationalStore(path)
     try:
-        assert migrated.schema_version() == 6
+        assert migrated.schema_version() == 7
         assert {"vx_signals", "manual_executions"} <= set(migrated.table_names())
         old = migrated.get_opportunity("SIG-OLD")
         assert old["status"] == "TARGET_HIT" and old["observed_premium"] == 121.0
@@ -119,7 +119,7 @@ def test_reopening_a_migrated_database_changes_nothing_and_a_newer_version_is_re
     build_v5_database(path)
     OperationalStore(path).close()
     again = OperationalStore(path)
-    assert again.schema_version() == 6 and again.row_counts()["opportunities"] == 1
+    assert again.schema_version() == 7 and again.row_counts()["opportunities"] == 1
     again.close()
     raw = sqlite3.connect(path)
     raw.execute("PRAGMA user_version = 99")

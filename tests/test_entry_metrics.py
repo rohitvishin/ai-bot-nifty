@@ -333,7 +333,7 @@ def test_v3_database_migrates_with_backup_and_old_rows_stay_null(bundle, tmp_pat
     raw.close()
     migrated = OperationalStore(path)
     try:
-        assert migrated.schema_version() == 6
+        assert migrated.schema_version() == 7
         assert (tmp_path / "ops.sqlite3.bak-v3").exists()
         assert migrated.get_opportunity_metrics(sid) is None  # historical: NULL
         migrated.finalize_opportunity(

@@ -39,7 +39,7 @@ import sqlite3
 import threading
 import typing
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 ALLOWED_TABLES = frozenset(
     {
@@ -53,6 +53,7 @@ ALLOWED_TABLES = frozenset(
         "opportunity_context",  # strategy context, exit rules and option quality
         "opportunity_excursions",  # MAE/MFE of underlying and premium
         "vx_signals",  # every detected VX setup and what became of it (schema v6)
+        "vx_shadow_labels",  # log-only research labels per VX CONTINUE signal (schema v7)
         "manual_executions",  # optional log of trades the user executed by hand (schema v6)
         "sqlite_sequence",  # SQLite's own AUTOINCREMENT bookkeeping
     }
@@ -437,9 +438,28 @@ _SCHEMA_V6 = (
     """,
     "CREATE INDEX idx_manual_exec_opportunity ON manual_executions (opportunity_id)",
 )
+_SCHEMA_V7 = (
+    # Additive and log-only: research labels stored next to a VX setup. Nothing
+    # reads this table to make a decision.
+    """
+    CREATE TABLE IF NOT EXISTS vx_shadow_labels (
+        vx_signal_id TEXT PRIMARY KEY,
+        label_version TEXT NOT NULL,
+        computed_at TEXT NOT NULL,
+        ema50_gap_atr REAL,
+        ema50_conflict INTEGER CHECK (ema50_conflict IN (0,1)),
+        farside_atr REAL,
+        farside_weak_bull INTEGER CHECK (farside_weak_bull IN (0,1)),
+        expiry_day INTEGER CHECK (expiry_day IN (0,1)),
+        expiry_day_inferred INTEGER CHECK (expiry_day_inferred IN (0,1)),
+        history_len INTEGER,
+        note TEXT
+    )
+    """,
+)
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4, 5: _SCHEMA_V5,
-    6: _SCHEMA_V6,
+    6: _SCHEMA_V6, 7: _SCHEMA_V7,
 }
 # Columns callers may supply. Re-entry context and bookkeeping columns are
 # computed by the store itself and cannot be passed in.
@@ -1352,6 +1372,27 @@ class OperationalStore:
                 return cursor.rowcount == 1
         except sqlite3.Error as exc:
             raise StoreError(f"could not record VX signal: {exc}") from exc
+
+    def record_vx_shadow_labels(self, labels: dict[str, typing.Any], computed_at: dt.datetime) -> bool:
+        """Persist log-only research labels for a VX signal (once). Never read by decisions."""
+        try:
+            with self._tx() as conn:
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO vx_shadow_labels (vx_signal_id, label_version, "
+                    "computed_at, ema50_gap_atr, ema50_conflict, farside_atr, "
+                    "farside_weak_bull, expiry_day, expiry_day_inferred, history_len, note) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        labels["vx_signal_id"], labels["label_version"], computed_at.isoformat(),
+                        labels["ema50_gap_atr"], labels["ema50_conflict"], labels["farside_atr"],
+                        labels["farside_weak_bull"], labels["expiry_day"],
+                        labels["expiry_day_inferred"], labels["history_len"],
+                        clean_text(labels["note"], 200) if labels["note"] else None,
+                    ),
+                )
+                return cursor.rowcount == 1
+        except sqlite3.Error as exc:
+            raise StoreError(f"could not record VX shadow labels: {exc}") from exc
 
     def finalize_vx_signal(
         self, vx_signal_id: str, disposition: str, reason: str, at: dt.datetime,
